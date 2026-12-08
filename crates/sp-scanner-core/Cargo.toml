@@ -1,5 +1,5 @@
 [package]
-name = "droid-check-core"
+name = "sp-scanner-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

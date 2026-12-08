@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/droid-check-core", "crates/droid-check", "crates/droid-check-ui"]
+members = ["crates/sp-scanner-core", "crates/sp-scanner", "crates/sp-scanner-ui"]
 
 [workspace.package]
 version = "0.1.0"

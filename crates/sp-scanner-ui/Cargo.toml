@@ -1,10 +1,11 @@
 [package]
-name = "droid-check"
+name = "sp-scanner-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-droid-check-core = { path = "../droid-check-core" }
-serde_json.workspace = true
+sp-scanner-core = { path = "../sp-scanner-core" }
 libc.workspace = true
+ab_glyph = "0.2"
+memmap2 = "0.9"

@@ -90,8 +90,8 @@ pub fn error(code: &str, lang: Lang) -> &'static str {
         "many_devices" => ("Android を 1 台だけつないでください", "Connect only one Android"),
         "not_ready" => ("Android の準備ができていません", "The Android is not ready"),
         "no_android_db" => (
-            "定義がありません。droid-check build-db を実行します",
-            "No signatures. Run droid-check build-db",
+            "定義がありません。sp-scanner build-db を実行します",
+            "No signatures. Run sp-scanner build-db",
         ),
         "no_clamav_db" => (
             "ClamAV の定義がありません。sudo freshclam を実行します",

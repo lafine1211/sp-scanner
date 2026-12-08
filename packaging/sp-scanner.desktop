@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SP-Scanner
+Comment=SP-Scanner for Android: checks a USB-connected Android phone with ClamAV
+Exec=/usr/bin/sp-scanner-ui
+Icon=share/images/sp-scanner.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false

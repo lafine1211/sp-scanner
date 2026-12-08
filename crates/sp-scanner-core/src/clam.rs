@@ -224,7 +224,7 @@ pub fn scan_stream(db: &Path, serial: &str, remote: &str, timeout: Duration) -> 
     let db_s = db.to_string_lossy().into_owned();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = ScanTemp(PathBuf::from(SCAN_TEMP).join(format!("droid-check-{}-{n}", std::process::id())));
+    let tmp = ScanTemp(PathBuf::from(SCAN_TEMP).join(format!("sp-scanner-{}-{n}", std::process::id())));
     fs::create_dir_all(&tmp.0).map_err(|e| CheckError::new("write_failed", e.to_string()))?;
     let temp = format!("--tempdir={}", tmp.0.display());
     let max_scan = format!("--max-scansize={}M", MAX_SCAN_BYTES / 1_048_576);

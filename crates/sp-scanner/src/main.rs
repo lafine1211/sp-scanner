@@ -1,13 +1,13 @@
-//! droid-check の CLI。画面のない機械(Raspberry Pi Zero など)で使う。
+//! sp-scanner の CLI。画面のない機械(Raspberry Pi Zero など)で使う。
 //!
-//!   droid-check scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
-//!   droid-check build-db     ClamAV の定義から Android 向けの定義を作る
-//!   droid-check status       USB でつないだ Android の状態
-//!   droid-check packages     入っているアプリ(アプリ検査で選ぶ名前)
+//!   sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
+//!   sp-scanner build-db     ClamAV の定義から Android 向けの定義を作る
+//!   sp-scanner status       USB でつないだ Android の状態
+//!   sp-scanner packages     入っているアプリ(アプリ検査で選ぶ名前)
 
-use droid_check_core::adb::{device_state, DeviceState};
-use droid_check_core::text::{self, Lang};
-use droid_check_core::{clam, scan, CheckError, Event, Level, Mode, Report};
+use sp_scanner_core::adb::{device_state, DeviceState};
+use sp_scanner_core::text::{self, Lang};
+use sp_scanner_core::{clam, scan, CheckError, Event, Level, Mode, Report};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,10 +19,10 @@ extern "C" fn on_signal(_: libc::c_int) {
 }
 
 const USAGE: &str = "usage:
-  droid-check scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
-  droid-check build-db
-  droid-check status
-  droid-check packages";
+  sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
+  sp-scanner build-db
+  sp-scanner status
+  sp-scanner packages";
 
 fn mode_label(m: Mode, lang: Lang) -> &'static str {
     match (m, lang) {
@@ -135,12 +135,12 @@ fn main() {
         libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
     let code = match args.first().map(String::as_str) {
-        Some("build-db") => match clam::build_db(&droid_check_core::db_dir()) {
+        Some("build-db") => match clam::build_db(&sp_scanner_core::db_dir()) {
             Ok(n) => {
                 if lang == Lang::Ja {
-                    println!("Android 向けの定義 {n} 件を {} に作りました", droid_check_core::db_dir().display());
+                    println!("Android 向けの定義 {n} 件を {} に作りました", sp_scanner_core::db_dir().display());
                 } else {
-                    println!("Wrote {n} Android signatures to {}", droid_check_core::db_dir().display());
+                    println!("Wrote {n} Android signatures to {}", sp_scanner_core::db_dir().display());
                 }
                 0
             }

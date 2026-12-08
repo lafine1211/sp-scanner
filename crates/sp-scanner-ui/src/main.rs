@@ -1,4 +1,4 @@
-//! Android チェックの画面のアプリ(Cardputer ZERO、320x170)。
+//! SP-Scannerの画面のアプリ(Cardputer ZERO、320x170)。
 //!
 //! 調べ方を選ぶ → 調べている(進み具合、推定の残り時間)→ 結果。調べる処理は別のスレッドで動かす。
 //! 画面(/dev/fb0)に直接描き、キーボードの入力の装置を直接読む。microSD には何も書かない。
@@ -8,9 +8,9 @@ mod font;
 mod input;
 mod status;
 
-use droid_check_core::adb::{device_state, DeviceState};
-use droid_check_core::text::{self, Lang};
-use droid_check_core::{scan, Event, Level, Mode, Progress, Report};
+use sp_scanner_core::adb::{device_state, DeviceState};
+use sp_scanner_core::text::{self, Lang};
+use sp_scanner_core::{scan, Event, Level, Mode, Progress, Report};
 use fb::{Canvas, Color, Framebuffer};
 use font::Font;
 use input::{Key, Keyboard};
@@ -41,7 +41,7 @@ extern "C" fn on_stop(_: libc::c_int) {
 
 fn t(key: &str, lang: Lang) -> &'static str {
     let (ja, en) = match key {
-        "title" => ("Android チェック", "Android Check"),
+        "title" => ("SP-Scanner", "SP-Scanner"),
         "dev.none" => ("Android 未接続", "No Android"),
         "dev.unauthorized" => ("USB デバッグの許可待ち", "Allow USB debugging"),
         "dev.many" => ("Android が 2 台以上", "2+ Androids"),
@@ -137,10 +137,10 @@ fn eta_text(eta: Option<u64>, lang: Lang) -> String {
 
 /// 利用者の設定ファイル(言語の切り替えを覚える)。
 fn user_config() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config/droid-check/droid-check.conf"))
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config/sp-scanner/sp-scanner.conf"))
 }
 
-/// 言語は、利用者の設定ファイル、/etc/droid-check.conf の順に language=ja|en を探す。なければ日本語。
+/// 言語は、利用者の設定ファイル、/etc/sp-scanner.conf の順に language=ja|en を探す。なければ日本語。
 fn config_lang() -> Lang {
     let read = |p: &std::path::Path| {
         std::fs::read_to_string(p)
@@ -149,7 +149,7 @@ fn config_lang() -> Lang {
     };
     user_config()
         .and_then(|p| read(&p))
-        .or_else(|| read(std::path::Path::new("/etc/droid-check.conf")))
+        .or_else(|| read(std::path::Path::new("/etc/sp-scanner.conf")))
         .unwrap_or(Lang::Ja)
 }
 
@@ -309,7 +309,7 @@ enum Msg {
     Status(DeviceState),
     Packages(Result<Vec<(String, bool)>, String>),
     Scan(Event),
-    Done(Box<Result<Report, droid_check_core::CheckError>>),
+    Done(Box<Result<Report, sp_scanner_core::CheckError>>),
     Info(Result<std::collections::BTreeMap<String, String>, String>),
     Built(Result<u64, String>),
     /// パスワードなしで更新できなかった(パスワードを聞く)
@@ -844,7 +844,7 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             if update {
-                let r = droid_check_core::clam::update_clamav(password.as_deref());
+                let r = sp_scanner_core::clam::update_clamav(password.as_deref());
                 if let Some(pw) = password {
                     let mut v = pw.into_bytes();
                     v.iter_mut().for_each(|b| *b = 0);
@@ -861,7 +861,7 @@ impl App {
                     Ok(()) => {}
                 }
             }
-            let r = droid_check_core::clam::build_db(&droid_check_core::db_dir()).map_err(|e| e.code.to_string());
+            let r = sp_scanner_core::clam::build_db(&sp_scanner_core::db_dir()).map_err(|e| e.code.to_string());
             let _ = tx.send(Msg::Built(r));
         });
     }
@@ -898,7 +898,7 @@ impl App {
 
     fn draw_sigs(&mut self, cv: &mut Canvas, f: &mut Font) {
         let lang = self.lang;
-        let n = droid_check_core::clam::db_signatures(&droid_check_core::db_dir());
+        let n = sp_scanner_core::clam::db_signatures(&sp_scanner_core::db_dir());
         f.draw(cv, 8, 27, t("sigs.count", lang), 12, GREY, 150);
         if n == 0 {
             f.draw(cv, 8, 44, t("sigs.none", lang), 12, ORANGE, W - 16);
@@ -906,7 +906,7 @@ impl App {
             f.draw(cv, 160, 27, &format!("{n}{}", t("sigs.unit", lang)), 12, TEXT, W - 168);
         }
         f.draw(cv, 8, 66, t("sigs.clamav", lang), 12, GREY, W - 16);
-        for (k, (name, date, ver)) in droid_check_core::clam::clamav_versions().iter().enumerate() {
+        for (k, (name, date, ver)) in sp_scanner_core::clam::clamav_versions().iter().enumerate() {
             f.draw(cv, 16, 84 + k as i32 * 17, &format!("{name}  v{ver}  {date}"), 12, TEXT, W - 24);
         }
         for (k, l) in wrap(f, t("sigs.update", lang), 12, W - 16, 2).iter().enumerate() {
@@ -992,18 +992,29 @@ fn main() {
         libc::signal(libc::SIGINT, on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
     let lang = config_lang();
-    // 確かめ用:DROID_CHECK_SNAPSHOT=ファイル なら、一覧の画面を 1 枚描いて PPM で書き出して終える
+    // 確かめ用:SP_SCANNER_SNAPSHOT=ファイル なら、一覧の画面を 1 枚描いて PPM で書き出して終える
     // (画面には出さない。ランチャーの帯と重ならずに見た目を確かめるため)
-    if let Some(path) = std::env::var_os("DROID_CHECK_SNAPSHOT") {
+    if let Some(path) = std::env::var_os("SP_SCANNER_SNAPSHOT") {
         let (mut regular, mut bold) = match (Font::open(font::REGULAR), Font::open(font::BOLD)) {
             (Ok(r), Ok(b)) => (r, b),
             _ => std::process::exit(1),
         };
         let mut app = App::new(lang);
         app.dev = device_state();
-        // DROID_CHECK_SNAPSHOT_SCREEN=running:段階:% で、調べている画面を描く(例 running:connect:0)
-        if let Ok(spec) = std::env::var("DROID_CHECK_SNAPSHOT_SCREEN") {
+        // SP_SCANNER_SNAPSHOT_SCREEN=running:段階:% で、調べている画面を描く(例 running:connect:0)
+        if let Ok(spec) = std::env::var("SP_SCANNER_SNAPSHOT_SCREEN") {
             let parts: Vec<&str> = spec.split(':').collect();
+            match parts.first().copied() {
+                // menu:行の番号(0 から)
+                Some("menu") => app.menu_sel = parts.get(1).and_then(|n| n.parse().ok()).unwrap_or(3).min(ITEMS.len() - 1),
+                Some("help") => app.screen = Screen::Help,
+                Some("sigs") => app.screen = Screen::Sigs,
+                Some("info") => {
+                    app.screen = Screen::Info;
+                    app.info = scan::device_info().ok();
+                }
+                _ => {}
+            }
             if parts.first() == Some(&"running") {
                 let phase: &'static str = match parts.get(1).copied().unwrap_or("scan") {
                     "connect" => "connect",
@@ -1034,17 +1045,17 @@ fn main() {
         let _ = std::fs::write(path, out);
         return;
     }
-    let mut fbdev = match Framebuffer::open(&std::env::var("DROID_CHECK_FB").unwrap_or_else(|_| "/dev/fb0".into())) {
+    let mut fbdev = match Framebuffer::open(&std::env::var("SP_SCANNER_FB").unwrap_or_else(|_| "/dev/fb0".into())) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("droid-check-ui: framebuffer: {e}");
+            eprintln!("sp-scanner-ui: framebuffer: {e}");
             std::process::exit(1);
         }
     };
     let (mut regular, mut bold) = match (Font::open(font::REGULAR), Font::open(font::BOLD)) {
         (Ok(r), Ok(b)) => (r, b),
         (Err(e), _) | (_, Err(e)) => {
-            eprintln!("droid-check-ui: font: {e}");
+            eprintln!("sp-scanner-ui: font: {e}");
             std::process::exit(1);
         }
     };

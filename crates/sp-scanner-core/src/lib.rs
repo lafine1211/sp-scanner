@@ -7,7 +7,7 @@
 //! - microSD の寿命を縮めないよう、端末のファイルは microSD に書かない。小さなファイルは ClamAV に
 //!   直接流し、大きなファイルは端末の上で MD5 を計算して照らす。外部には何も送らない。
 //!
-//! CLI(`droid-check`)と画面のアプリ(`droid-check-ui`)は、どちらもこのライブラリを使う。
+//! CLI(`sp-scanner`)と画面のアプリ(`sp-scanner-ui`)は、どちらもこのライブラリを使う。
 
 pub mod adb;
 pub mod checks;
@@ -50,9 +50,9 @@ pub type Result<T> = std::result::Result<T, CheckError>;
 
 /// Android 向けの定義の置き場所(利用者のホームの下。root は要らない)。
 pub fn db_dir() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("DROID_CHECK_DB") {
+    if let Some(p) = std::env::var_os("SP_SCANNER_DB") {
         return p.into();
     }
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
-    std::path::PathBuf::from(home).join(".local/share/droid-check/db")
+    std::path::PathBuf::from(home).join(".local/share/sp-scanner/db")
 }

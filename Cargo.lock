@@ -40,33 +40,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "droid-check"
-version = "0.1.0"
-dependencies = [
- "droid-check-core",
- "libc",
- "serde_json",
-]
-
-[[package]]
-name = "droid-check-core"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "serde",
-]
-
-[[package]]
-name = "droid-check-ui"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "droid-check-core",
- "libc",
- "memmap2",
-]
-
-[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,6 +161,33 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "sp-scanner"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sp-scanner-core",
+]
+
+[[package]]
+name = "sp-scanner-core"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+]
+
+[[package]]
+name = "sp-scanner-ui"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "libc",
+ "memmap2",
+ "sp-scanner-core",
+]
 
 [[package]]
 name = "syn"

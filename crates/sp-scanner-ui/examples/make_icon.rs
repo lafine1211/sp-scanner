@@ -1,7 +1,7 @@
 //! アイコン(角の丸い緑の四角に、白いスマートフォンと、それを調べる虫めがね)を PNG で書く。
 //! 外部のクレートを使わない(PNG は無圧縮の deflate で書く)。
 //!
-//!   cargo run -p droid-check-ui --example make_icon -- out.png:100 out_80.png:80
+//!   cargo run -p sp-scanner-ui --example make_icon -- out.png:100 out_80.png:80
 
 use std::f32::consts::FRAC_1_SQRT_2;
 
