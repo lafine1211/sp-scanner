@@ -1,0 +1,41 @@
+{
+  "package_name": "sp-scanner",
+  "version": "0.1.0",
+  "app_name": "SP-Scanner",
+  "bin_name": "sp-scanner-ui",
+  "description": "SP-Scanner for Android: check an Android phone before it goes online",
+  "store": {
+    "summary": "SP-Scanner for Android: scan a USB-connected phone with ClamAV",
+    "description": "SP-Scanner for Android checks an Android phone connected by USB before you take it online. Some low-cost phones ship with malware preinstalled. Over adb (no root) it reads the apps and the core system files of the phone and scans them with the Android signatures of ClamAV, then lists firmware signed with test keys, special permissions (accessibility, notification access, device admin, installing other apps), apps installed outside the Play Store, and system apps with unfamiliar names.\n\nNothing is copied to the SD card: small files are streamed into ClamAV and large files are checked by hashes computed on the phone. Nothing is sent anywhere.\n\nMODES\nQuick - settings and permissions only\nUser apps only\nOne app - one app and its permissions\nDefault - user apps, unfamiliar system apps, core files\nDeep - everything in the system\n\nCONNECT\nSet the USB Switch on the left to Host, connect the phone to the left USB-A port, and allow USB debugging on the phone.\n\nA match means a known Android malware signature; no match does not prove the phone is safe.\n\nAndroid is a trademark of Google LLC.",
+    "categories": ["Security", "System Tools"],
+    "screenshots": [
+      "screenshots/1-menu.png",
+      "screenshots/2-how-to-connect.png",
+      "screenshots/5-device-info.png",
+      "screenshots/6-signatures.png"
+    ],
+    "icon": "packaging/icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/lafine1211/sp-scanner",
+    "author": {
+      "github": "lafine1211",
+      "display_name": "lafine1211"
+    },
+    "share_code": "SPSC",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": false
+    },
+    "locales": {
+      "ja": {
+        "title": "SP-Scanner",
+        "summary": "USB でつないだ Android を、ネットに出す前に ClamAV で調べる"
+      }
+    }
+  }
+}
