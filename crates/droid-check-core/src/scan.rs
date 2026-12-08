@@ -214,6 +214,45 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     emit(Event::Progress(est.progress()));
     let hashdb = clam::HashDb::load(&db);
 
+    // 小さなファイル 1 つを ClamAV に流して調べる(すべての定義を使う)。メモリが足りないときと、
+    // ClamAV が失敗したときは、そのファイルだけハッシュで照らす(調べ全体は止めない)
+    let mut hash_fallback = 0u64;
+    let stream_one = |remote: &String, owner: &String, est: &mut Estimator, rep: &mut Report,
+                      emit: &mut dyn FnMut(Event), fallback: &mut u64| {
+        let size = sizes[remote];
+        let t = Instant::now();
+        let streamed = if clam::stream_fits(size, clam::mem_available()) {
+            clam::scan_stream(&db, &adb.serial, remote, Duration::from_secs(600)).ok()
+        } else {
+            None
+        };
+        let hits = match streamed {
+            Some(h) => h,
+            None => {
+                *fallback += 1;
+                let sums = device::remote_md5(&adb, std::slice::from_ref(remote));
+                sums.get(remote).and_then(|m| hashdb.lookup(m, size)).map(|s| vec![s.to_string()]).unwrap_or_default()
+            }
+        };
+        est.stream_secs += t.elapsed().as_secs_f64();
+        est.streamed += size;
+        est.done_files += 1;
+        rep.scanned_files += 1;
+        rep.scanned_bytes += size;
+        for sig in hits {
+            rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
+            emit(Event::Found { package: owner.clone(), signature: sig, path: remote.clone() });
+        }
+    };
+
+    // 残り時間を早く出すため、小さなファイルを先に 3 つ流して、ClamAV の速さを測る
+    let first = small.len().min(3);
+    for (remote, owner) in &small[..first] {
+        check_cancel()?;
+        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback);
+        emit(Event::Progress(est.progress()));
+    }
+
     // 大きなファイル:端末の上で MD5 を計算し、ファイル全体のハッシュの定義と照らす
     for part in large.chunks(4) {
         check_cancel()?;
@@ -239,36 +278,11 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         rep.add(Level::Info, "large_hash_only", large.len().to_string(), format!("{mb} MB"));
     }
 
-    // 小さなファイル:ClamAV に直接流す(すべての定義を使う)。メモリが足りないときと、ClamAV が
-    // 失敗したときは、そのファイルだけハッシュで照らす(調べ全体は止めない)
+    // 残りの小さなファイル
     let mut last_emit = Instant::now();
-    let mut hash_fallback = 0u64;
-    for (remote, owner) in small {
+    for (remote, owner) in &small[first..] {
         check_cancel()?;
-        let size = sizes[remote];
-        let t = Instant::now();
-        let streamed = if clam::stream_fits(size, clam::mem_available()) {
-            clam::scan_stream(&db, &adb.serial, remote, Duration::from_secs(600)).ok()
-        } else {
-            None
-        };
-        let hits = match streamed {
-            Some(h) => h,
-            None => {
-                hash_fallback += 1;
-                let sums = device::remote_md5(&adb, std::slice::from_ref(remote));
-                sums.get(remote).and_then(|m| hashdb.lookup(m, size)).map(|s| vec![s.to_string()]).unwrap_or_default()
-            }
-        };
-        est.stream_secs += t.elapsed().as_secs_f64();
-        est.streamed += size;
-        est.done_files += 1;
-        rep.scanned_files += 1;
-        rep.scanned_bytes += size;
-        for sig in hits {
-            rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
-            emit(Event::Found { package: owner.clone(), signature: sig, path: remote.clone() });
-        }
+        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback);
         if last_emit.elapsed().as_millis() >= 500 {
             last_emit = Instant::now();
             emit(Event::Progress(est.progress()));

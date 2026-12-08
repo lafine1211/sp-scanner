@@ -66,6 +66,8 @@ fn t(key: &str, lang: Lang) -> &'static str {
         "phase.scan" => ("ファイルを調べています", "Scanning files"),
         "phase.cancel" => ("取り消しています", "Cancelling"),
         "eta.estimating" => ("残り時間を見積もっています", "Estimating time left"),
+        "elapsed" => ("経過 ", "Elapsed "),
+        "prep" => ("準備 ", "Preparing "),
         "files" => ("ファイル", "files"),
         "found" => ("定義に当たったファイル ", "Signature matches "),
         "sum.danger" => ("危険 ", "Danger "),
@@ -301,6 +303,7 @@ struct App {
     scanning: bool,
     cancel: Arc<AtomicBool>,
     progress: Progress,
+    scan_started: Instant,
     found: usize,
     report: Option<Report>,
     result_sel: usize,
@@ -334,6 +337,7 @@ impl App {
             scanning: false,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Progress::default(),
+            scan_started: Instant::now(),
             found: 0,
             report: None,
             result_sel: 0,
@@ -381,6 +385,7 @@ impl App {
         self.scanning = true;
         self.found = 0;
         self.progress = Progress { phase: "connect", ..Default::default() };
+        self.scan_started = Instant::now();
         self.cancel = Arc::new(AtomicBool::new(false));
         self.screen = Screen::Running;
         self.dirty = true;
@@ -667,10 +672,28 @@ impl App {
             Screen::Running => {
                 let p = self.progress.clone();
                 fb.draw(cv, 6, 28, t(&format!("phase.{}", p.phase), lang), 14, TEXT, W - 12);
+                // 準備の段階(接続、設定と権限、ファイルの一覧)は、何段階目かで帯を少し進める
+                let prep_step = match p.phase {
+                    "connect" => Some(1),
+                    "checks" => Some(2),
+                    "listing" => Some(3),
+                    _ => None,
+                };
+                let percent = match prep_step {
+                    Some(n) => n * 2,
+                    None => p.percent,
+                };
                 cv.round_rect(6, 54, W - 12, 14, 4, LINE);
-                let filled = ((W - 12) as u32 * p.percent / 100) as i32;
+                let filled = ((W - 12) as u32 * percent / 100) as i32;
                 if filled > 0 {
                     cv.round_rect(6, 54, filled.max(8), 14, 4, GREEN);
+                }
+                let secs = self.scan_started.elapsed().as_secs();
+                let elapsed = format!("{}{}:{:02}", t("elapsed", lang), secs / 60, secs % 60);
+                let ew = f.width(&elapsed, 12);
+                f.draw(cv, W - 6 - ew, 118, &elapsed, 12, GREY, ew + 2);
+                if let Some(n) = prep_step {
+                    fb.draw(cv, 6, 76, &format!("{}{n}/3", t("prep", lang)), 14, TEXT, W - 12);
                 }
                 if p.total_files > 0 {
                     let line = format!("{}%   {}", p.percent, eta_text(p.eta_secs, lang));
