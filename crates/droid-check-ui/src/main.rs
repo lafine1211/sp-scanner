@@ -761,7 +761,7 @@ impl App {
                 if let Some(n) = prep_step {
                     fb.draw(cv, 6, 76, &format!("{}{n}/3", t("prep", lang)), 14, TEXT, W - 12);
                 }
-                if p.total_files > 0 {
+                if prep_step.is_none() && p.total_files > 0 {
                     let line = format!("{}%   {}", p.percent, eta_text(p.eta_secs, lang));
                     fb.draw(cv, 6, 76, &line, 14, TEXT, W - 12);
                     let counts = format!(
@@ -997,6 +997,30 @@ fn main() {
         };
         let mut app = App::new(lang);
         app.dev = device_state();
+        // DROID_CHECK_SNAPSHOT_SCREEN=running:段階:% で、調べている画面を描く(例 running:connect:0)
+        if let Ok(spec) = std::env::var("DROID_CHECK_SNAPSHOT_SCREEN") {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.first() == Some(&"running") {
+                let phase: &'static str = match parts.get(1).copied().unwrap_or("scan") {
+                    "connect" => "connect",
+                    "checks" => "checks",
+                    "listing" => "listing",
+                    _ => "scan",
+                };
+                let pct: u32 = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+                app.screen = Screen::Running;
+                app.scanning = true;
+                app.progress = Progress {
+                    phase,
+                    percent: pct,
+                    eta_secs: if pct > 0 { Some(754) } else { None },
+                    done_files: 120 * pct as u64 / 100 * 6,
+                    total_files: 799,
+                    done_bytes: 13_428 * 1_048_576 * pct as u64 / 100,
+                    total_bytes: 13_428 * 1_048_576,
+                };
+            }
+        }
         let mut cv = Canvas::new(W as usize, H as usize);
         app.draw(&mut cv, &mut regular, &mut bold);
         let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();

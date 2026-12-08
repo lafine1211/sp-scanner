@@ -67,7 +67,7 @@ struct FixScreenInfo {
     reserved: [u16; 2],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color(pub u8, pub u8, pub u8);
 
 impl Color {
@@ -106,8 +106,12 @@ impl Canvas {
         *p = Color(mix(p.0, c.0), mix(p.1, c.1), mix(p.2, c.2));
     }
 
-    /// 角の丸い四角を塗る。
+    /// 角の丸い四角を塗る。丸みは、幅と高さの半分までに抑える(細い帯でも描けるように)。
     pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Color) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = r.min((w - 1) / 2).min((h - 1) / 2).max(0);
         for yy in 0..h {
             for xx in 0..w {
                 let cx = xx.clamp(r, w - 1 - r);
@@ -181,5 +185,22 @@ impl Drop for Framebuffer {
         unsafe {
             libc::munmap(self.map as *mut libc::c_void, self.len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_rect_with_any_size() {
+        let mut cv = Canvas::new(40, 20);
+        for w in -2..12 {
+            for h in -2..12 {
+                cv.round_rect(1, 1, w, h, 4, Color(1, 2, 3));
+            }
+        }
+        cv.round_rect(0, 0, 8, 14, 4, Color(9, 9, 9));
+        assert_eq!(cv.px[7 * 40 + 3], Color(9, 9, 9));
     }
 }
