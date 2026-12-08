@@ -8,7 +8,8 @@
 - 抜き出したファイルは調べたらすぐ消す。外部のサービスには何も送らない。
 
 使い方:
-  droid_check.py scan [--json] [--keep-going]   つないでいる Android を調べる
+  droid_check.py scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json]
+                                                 つないでいる Android を調べる(既定は default)
   droid_check.py build-db                        ClamAV の定義から Android 向けの定義を作る
   droid_check.py --serve                         標準入出力の JSON の行で操作する(画面のアプリ用)
 """
@@ -152,6 +153,7 @@ class Report:
     skipped_files: int = 0
     signatures: int = 0
     seconds: float = 0.0
+    mode: str = "default"
 
     def add(self, level: str, code: str, subject: str = "", detail: str = "") -> None:
         self.findings.append(Finding(level, code, subject, detail))
@@ -259,10 +261,11 @@ def check_special_access(adb: Adb, pkgs: list[Package], rep: Report) -> None:
         rep.add("warn" if name in system else "info", "install_unknown_apps", name, "system" if name in system else "user")
 
 
-def check_unusual_system_apps(info: dict, pkgs: list[Package], rep: Report) -> None:
+def check_unusual_system_apps(info: dict, pkgs: list[Package], rep: Report) -> list[Package]:
     """メーカー名とも Google とも、よくあるチップの会社とも関係のない名前のシステムのアプリ。
-    これだけでマルウェアとは言えないので、見直す候補として出す。"""
+    これだけでマルウェアとは言えないので、見直す候補として出す。デフォルトの調査では、これを抜き出す。"""
     brands = {b.lower() for b in (info.get("ro.product.manufacturer", ""), info.get("ro.product.brand", "")) if b}
+    found = []
     for p in pkgs:
         if not p.system:
             continue
@@ -272,6 +275,8 @@ def check_unusual_system_apps(info: dict, pkgs: list[Package], rep: Report) -> N
         if any(b and b in n for b in brands):
             continue
         rep.add("info", "unusual_system_app", p.name, p.path)
+        found.append(p)
+    return found
 
 
 # ---------------------------------------------------------------- ClamAV
@@ -360,9 +365,56 @@ def remote_size(adb: Adb, path: str) -> int:
     return int(out) if out.isdigit() else 0
 
 
-def framework_files(adb: Adb) -> list[str]:
+# 調べ方。数字が大きいほど、抜き出すファイルが多い
+MODES = ("quick", "user", "app", "default", "deep")
+MODE_JA = {
+    "quick": "クイック(設定と権限だけ。ファイルは抜き出さない)",
+    "user": "ユーザー領域のみ(利用者が入れたアプリ)",
+    "app": "アプリ検査(選んだアプリ)",
+    "default": "デフォルト(利用者のアプリ、見慣れない名前のシステムのアプリ、土台の主なファイル)",
+    "deep": "ディープ(システムの領域をすべて)",
+}
+# アプリ検査で、持っていれば知らせる権限(画面の上に出る、SMS、通話、位置、端末の管理など)
+SENSITIVE_PERMISSIONS = (
+    "android.permission.SYSTEM_ALERT_WINDOW",
+    "android.permission.READ_SMS",
+    "android.permission.SEND_SMS",
+    "android.permission.RECEIVE_SMS",
+    "android.permission.READ_CALL_LOG",
+    "android.permission.READ_CONTACTS",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.CAMERA",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "android.permission.INSTALL_PACKAGES",
+    "android.permission.WRITE_SECURE_SETTINGS",
+    "android.permission.BIND_ACCESSIBILITY_SERVICE",
+    "android.permission.BIND_DEVICE_ADMIN",
+    "android.permission.READ_PHONE_STATE",
+    "android.permission.QUERY_ALL_PACKAGES",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+)
+
+
+def app_details(adb: Adb, pkg: Package, rep: Report) -> None:
+    """アプリ検査:版、入れた元、持っている注意の要る権限。"""
+    out = adb.shell(f"dumpsys package {pkg.name}", timeout=60)
+    version = re.search(r"versionName=(\S+)", out)
+    granted = sorted(set(re.findall(r"(android\.permission\.[A-Z_]+): granted=true", out)))
+    requested = set(re.findall(r"^\s+(android\.permission\.[A-Z_]+)\s*$", out, re.M))
+    rep.add("info", "app_info", pkg.name,
+            f"version={version.group(1) if version else '?'} installer={pkg.installer or 'none'} "
+            f"{'system' if pkg.system else 'user'} {pkg.path}")
+    for perm in SENSITIVE_PERMISSIONS:
+        if perm in granted or perm in requested:
+            rep.add("warn" if perm in granted else "info", "app_permission", pkg.name,
+                    perm.rsplit(".", 1)[1] + (" granted" if perm in granted else " requested"))
+
+
+def framework_files(adb: Adb, all_jars: bool = True) -> list[str]:
     files = []
-    for d in FRAMEWORK_DIRS:
+    for d in FRAMEWORK_DIRS if all_jars else []:
         out = adb.shell(f"ls {d}/*.jar 2>/dev/null", timeout=20)
         files += [l.strip() for l in out.splitlines() if l.strip().endswith(".jar")]
     for f in FRAMEWORK_FILES:
@@ -371,9 +423,14 @@ def framework_files(adb: Adb) -> list[str]:
     return files
 
 
-def scan(emit=lambda ev: None) -> Report:
+def scan(emit=lambda ev: None, mode: str = "default", packages: list[str] | None = None) -> Report:
+    if mode not in MODES:
+        raise CheckError("bad_mode", mode)
+    if mode == "app" and not packages:
+        raise CheckError("no_package")
     t0 = time.time()
     rep = Report()
+    rep.mode = mode
     rep.signatures = db_signatures()
     if rep.signatures == 0:
         raise CheckError("no_android_db")
@@ -383,24 +440,47 @@ def scan(emit=lambda ev: None) -> Report:
     rep.device = {"serial": serial, **info}
     emit({"ev": "device", "device": rep.device})
 
-    check_build(info, rep)
     pkgs = list_packages(adb)
     rep.device["packages_system"] = sum(1 for p in pkgs if p.system)
     rep.device["packages_user"] = sum(1 for p in pkgs if not p.system)
-    for p in pkgs:
-        if not p.system and p.installer not in ("com.android.vending", "com.google.android.packageinstaller"):
-            rep.add("info", "sideloaded", p.name, p.installer or "unknown")
-    check_special_access(adb, pkgs, rep)
-    check_unusual_system_apps(info, pkgs, rep)
+
+    if mode == "app":
+        by_name = {p.name: p for p in pkgs}
+        missing = [n for n in packages or [] if n not in by_name]
+        if missing:
+            raise CheckError("package_not_found", ",".join(missing))
+        chosen = [by_name[n] for n in packages or []]
+        names = {p.name for p in chosen}
+        whole = Report()
+        check_special_access(adb, pkgs, whole)
+        rep.findings += [f for f in whole.findings if f.subject in names]
+        for p in chosen:
+            app_details(adb, p, rep)
+        apps = chosen
+        framework: list[str] = []
+    else:
+        check_build(info, rep)
+        for p in pkgs:
+            if not p.system and p.installer not in ("com.android.vending", "com.google.android.packageinstaller"):
+                rep.add("info", "sideloaded", p.name, p.installer or "unknown")
+        check_special_access(adb, pkgs, rep)
+        unusual = check_unusual_system_apps(info, pkgs, rep)
+        user_apps = [p for p in pkgs if not p.system]
+        apps = {"quick": [], "user": user_apps, "default": user_apps + unusual, "deep": pkgs}[mode]
+        framework = {"quick": [], "user": [], "default": framework_files(adb, all_jars=False),
+                     "deep": framework_files(adb, all_jars=True)}[mode]
     emit({"ev": "checked", "packages": len(pkgs)})
 
-    # 抜き出す対象:システムと利用者のアプリの APK、Android の土台
+    # 抜き出す対象:選んだアプリの APK(分割 APK も)と、Android の土台
     targets: list[tuple[str, str]] = []  # (端末の場所, どのアプリか)
-    for p in pkgs:
+    for p in apps:
         for path in apk_paths(adb, p):
             targets.append((path, p.name))
-    for f in framework_files(adb):
+    for f in framework:
         targets.append((f, "framework"))
+    if not targets:
+        rep.seconds = round(time.time() - t0, 1)
+        return rep
 
     work = os.path.join(WORK_ROOT, re.sub(r"[^\w.-]", "_", serial))
     shutil.rmtree(work, ignore_errors=True)
@@ -466,11 +546,14 @@ CODE_JA = {
     "install_unknown_apps": "ほかのアプリを入れる許可があります",
     "unusual_system_app": "メーカー名とも Google とも関係のない名前のシステムのアプリです",
     "sideloaded": "Play ストア以外から入ったアプリです",
+    "app_info": "アプリの情報",
+    "app_permission": "注意の要る権限",
 }
 
 
 def print_text(rep: Report) -> None:
     d = rep.device
+    print(f"調べ方: {MODE_JA.get(rep.mode, rep.mode)}")
     print(f"{d.get('ro.product.manufacturer')} {d.get('ro.product.model')}  Android {d.get('ro.build.version.release')}"
           f"  パッチ {d.get('ro.build.version.security_patch')}")
     print(f"  {d.get('ro.build.fingerprint')}")
@@ -480,7 +563,9 @@ def print_text(rep: Report) -> None:
     order = {"danger": 0, "warn": 1, "info": 2}
     for f in sorted(rep.findings, key=lambda f: (order[f.level], f.code, f.subject)):
         print(f"[{LEVEL_JA[f.level]}] {CODE_JA.get(f.code, f.code)}: {f.subject} {f.detail}".rstrip())
-    if not any(f.level == "danger" for f in rep.findings):
+    if rep.scanned_files == 0:
+        print("ファイルは抜き出していません(ClamAV では調べていません)。")
+    elif not any(f.level == "danger" for f in rep.findings):
         print("ClamAV の Android 向けの定義に当たったファイルはありません。")
 
 
@@ -498,7 +583,8 @@ def serve() -> None:
             continue
         try:
             if cmd == "scan":
-                rep = scan(emit)
+                req = json.loads(line)
+                rep = scan(emit, req.get("mode", "default"), req.get("packages"))
                 emit({"ev": "done", "report": asdict(rep)})
             elif cmd == "devices":
                 emit({"ev": "devices", "devices": list_devices()})
@@ -523,7 +609,11 @@ def main(argv: list[str]) -> int:
                     print(f"  {ev['done']}/{ev['total']} ({ev['bytes'] // (1024 * 1024)} MB)", file=sys.stderr)
                 elif ev["ev"] == "found":
                     print(f"  見つかりました: {ev['package']} {ev['signature']}", file=sys.stderr)
-            rep = scan(emit)
+            mode = "default"
+            if "--mode" in argv:
+                mode = argv[argv.index("--mode") + 1]
+            packages = [argv[i + 1] for i, a in enumerate(argv) if a == "--package" and i + 1 < len(argv)]
+            rep = scan(emit, mode, packages)
             if "--json" in argv:
                 print(json.dumps(asdict(rep), ensure_ascii=False, indent=1))
             else:

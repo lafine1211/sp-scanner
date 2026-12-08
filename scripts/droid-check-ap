@@ -1,0 +1,92 @@
+#!/bin/sh
+# 調べる Android をつなぐための、インターネットにつながない AP を出し入れする(root で動かす)。
+#
+#   droid-check-ap start   AP を出し、SSID とパスワードを 1 行ずつ出す
+#   droid-check-ap stop    AP を止め、足したものを消す
+#
+# - 上りの Wi-Fi(wlan0)は切らない。同じチップに AP 用の dcap0 を足し、上りと同じチャンネルで出す。
+# - 本体は通信を転送しない(net.ipv4.ip_forward=0 を確かめる)。つないだ Android はネットに出られない。
+# - AP の側からは、DHCP(udp 67)と mDNS(udp 5353。ワイヤレス デバッグの機器の発見)と、
+#   本体から始めた通信の返事だけを受け付ける。本体の SSH などには入れない。
+set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+IF=dcap0
+UPLINK=${DROID_CHECK_UPLINK:-wlan0}
+ADDR=10.79.0.1
+RUN=/run/droid-check
+HOSTAPD_CONF=$RUN/hostapd.conf
+HOSTAPD_PID=$RUN/hostapd.pid
+DNSMASQ_PID=$RUN/dnsmasq.pid
+NFT_TABLE=droid_check
+
+stop() {
+    for p in "$HOSTAPD_PID" "$DNSMASQ_PID"; do
+        [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null || true
+        rm -f "$p"
+    done
+    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    iw dev "$IF" del 2>/dev/null || true
+    rm -f "$HOSTAPD_CONF"
+}
+
+start() {
+    if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 0 ]; then
+        echo "ip_forward is on; refusing to start (the Android could reach the internet)" >&2
+        exit 2
+    fi
+    stop
+    mkdir -p "$RUN"
+    chmod 700 "$RUN"
+    phy=phy$(iw dev "$UPLINK" info | awk '/wiphy/ {print $2}')
+    channel=$(iw dev "$UPLINK" info | awk '/channel/ {print $2; exit}')
+    [ -n "$channel" ] || channel=1
+    iw phy "$phy" interface add "$IF" type __ap
+    nmcli device set "$IF" managed no 2>/dev/null || true
+    ip addr add "$ADDR/24" dev "$IF"
+
+    suffix=$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')
+    ssid="DroidCheck-$suffix"
+    pass=$(od -An -N9 -tx1 /dev/urandom | tr -d ' \n')
+    umask 077
+    cat > "$HOSTAPD_CONF" <<EOF
+interface=$IF
+driver=nl80211
+ssid=$ssid
+hw_mode=g
+channel=$channel
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$pass
+EOF
+    hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF" >/dev/null
+    # DNS は出さない(--port=0)。名前を引けないので、つないだ Android はどこへも出ようとしにくい
+    dnsmasq --interface="$IF" --bind-interfaces --except-interface=lo --port=0 \
+        --dhcp-range=10.79.0.10,10.79.0.60,1h --dhcp-option=3 --dhcp-option=6 \
+        --pid-file="$DNSMASQ_PID" --conf-file=/dev/null
+
+    nft -f - <<EOF
+table inet $NFT_TABLE {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "$IF" ct state established,related accept
+        iifname "$IF" udp dport { 67, 5353 } accept
+        iifname "$IF" drop
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "$IF" drop
+        oifname "$IF" drop
+    }
+}
+EOF
+    echo "$ssid"
+    echo "$pass"
+}
+
+case "${1:-}" in
+    start) start ;;
+    stop) stop ;;
+    *) echo "usage: $0 start|stop" >&2; exit 64 ;;
+esac

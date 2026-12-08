@@ -67,6 +67,19 @@ class ParseTest(unittest.TestCase):
                                ("install_unknown_apps", "com.sys", "warn")])
 
 
+class AppDetailsTest(unittest.TestCase):
+    def test_granted_and_requested_permissions(self):
+        adb = FakeAdb({"dumpsys package com.x": (
+            "    versionName=1.2.3\n    requested permissions:\n      android.permission.READ_SMS\n"
+            "      android.permission.CAMERA\n    runtime permissions:\n"
+            "      android.permission.CAMERA: granted=true, flags=[ ]\n")})
+        rep = dc.Report()
+        dc.app_details(adb, dc.Package("com.x", "/data/app/x/base.apk", False, "com.android.vending"), rep)
+        got = [(f.code, f.level, f.detail.split(" ")[0]) for f in rep.findings]
+        self.assertEqual(got, [("app_info", "info", "version=1.2.3"), ("app_permission", "info", "READ_SMS"),
+                               ("app_permission", "warn", "CAMERA")])
+
+
 def time_patch():
     import time
     t = time.gmtime()
