@@ -6,7 +6,7 @@ SP-Scanner for Android は、USB でつないだ Android のスマートフォ�
 
 Android is a trademark of Google LLC.
 
-![一覧](screenshots/1-menu.png) ![つなぎ方](screenshots/2-how-to-connect.png)
+![一覧](screenshots/1-menu.png) ![スキャン中](screenshots/3-scanning.png) ![結果](screenshots/4-result.png)
 
 ## 調べること
 
