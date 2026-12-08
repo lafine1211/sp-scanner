@@ -6,6 +6,7 @@
 mod fb;
 mod font;
 mod input;
+mod status;
 
 use droid_check_core::adb::{device_state, DeviceState};
 use droid_check_core::text::{self, Lang};
@@ -243,6 +244,50 @@ impl Item {
     }
 }
 
+/// Wi-Fi のアンテナ(4 本の棒)。強さに応じて塗る。つながっていなければ灰色の枠だけ。
+fn draw_wifi(cv: &mut Canvas, x: i32, y: i32, strength: Option<u32>) {
+    let bars = match strength {
+        None => 0,
+        Some(q) if q >= 75 => 4,
+        Some(q) if q >= 50 => 3,
+        Some(q) if q >= 25 => 2,
+        Some(_) => 1,
+    };
+    for i in 0..4 {
+        let h = 3 + i * 3;
+        let bx = x + i * 4;
+        let by = y + 12 - h;
+        if i < bars {
+            cv.fill(bx, by, 3, h, TEXT);
+        } else {
+            cv.fill(bx, by, 3, h, LINE);
+        }
+    }
+}
+
+/// 電池の形(枠と、残量のぶんの塗り)。充電中は緑、15% 以下で充電していなければ赤。
+fn draw_battery(cv: &mut Canvas, x: i32, y: i32, pct: u32, charging: bool) {
+    let (w, h) = (18, 10);
+    let color = if charging {
+        GREEN
+    } else if pct <= 15 {
+        RED
+    } else {
+        TEXT
+    };
+    // 枠
+    cv.fill(x, y, w, 1, GREY);
+    cv.fill(x, y + h - 1, w, 1, GREY);
+    cv.fill(x, y, 1, h, GREY);
+    cv.fill(x + w - 1, y, 1, h, GREY);
+    cv.fill(x + w, y + 3, 2, h - 6, GREY);
+    // 中身
+    let inner = ((w - 4) as u32 * pct.min(100) / 100) as i32;
+    if inner > 0 {
+        cv.fill(x + 2, y + 2, inner, h - 4, color);
+    }
+}
+
 /// 幅 `max_w` に収まるよう、文字列を最大 `lines` 行に折り返す。
 fn wrap(f: &mut Font, text: &str, size: u32, max_w: i32, lines: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
@@ -309,6 +354,9 @@ struct App {
     result_sel: usize,
     result_top: usize,
     toast: Option<(String, Color, Instant)>,
+    /// 本体の電池と Wi-Fi(5 秒ごとに読む)
+    status: status::Status,
+    last_power: Instant,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     dirty: bool,
@@ -343,6 +391,8 @@ impl App {
             result_sel: 0,
             result_top: 0,
             toast: None,
+            status: status::read(),
+            last_power: Instant::now(),
             tx,
             rx,
             dirty: true,
@@ -601,15 +651,31 @@ impl App {
             Screen::Password => title = format!("{} / {}", title, t("menu.sigs", lang)),
             _ => {}
         }
-        fb.draw(cv, 6, 2, &title, 14, TEXT, 170);
+        fb.draw(cv, 6, 2, &title, 14, TEXT, 150);
+        // 右端:Wi-Fi のアンテナ、電池、残量
+        let mut x = W - 4;
+        if let Some((pct, charging)) = self.status.battery {
+            let label = format!("{pct}%");
+            let lw = f.width(&label, 12);
+            x -= lw;
+            let low = !charging && pct <= 15;
+            f.draw(cv, x, 4, &label, 12, if low { RED } else { TEXT }, lw + 2);
+            x -= 24;
+            draw_battery(cv, x, 5, pct, charging);
+        }
+        if self.status.wifi_present {
+            x -= 18;
+            draw_wifi(cv, x, 4, self.status.wifi);
+        }
+        let dev_right = x - 6;
         let (dev, color) = match &self.dev {
             DeviceState::Ready { model, .. } => (if model.is_empty() { "Android".to_string() } else { model.clone() }, GREEN),
             DeviceState::Unauthorized => (t("dev.unauthorized", lang).to_string(), ORANGE),
             DeviceState::Many => (t("dev.many", lang).to_string(), ORANGE),
             DeviceState::None => (t("dev.none", lang).to_string(), GREY),
         };
-        let dw = f.width(&dev, 12).min(130);
-        f.draw(cv, W - 6 - dw, 4, &dev, 12, color, 130);
+        let dw = f.width(&dev, 12).min(100);
+        f.draw(cv, dev_right - dw, 4, &dev, 12, color, 100);
         cv.fill(0, BAR_H, W, 1, LINE);
 
         match self.screen {
@@ -922,6 +988,24 @@ fn main() {
         libc::signal(libc::SIGINT, on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
     let lang = config_lang();
+    // 確かめ用:DROID_CHECK_SNAPSHOT=ファイル なら、一覧の画面を 1 枚描いて PPM で書き出して終える
+    // (画面には出さない。ランチャーの帯と重ならずに見た目を確かめるため)
+    if let Some(path) = std::env::var_os("DROID_CHECK_SNAPSHOT") {
+        let (mut regular, mut bold) = match (Font::open(font::REGULAR), Font::open(font::BOLD)) {
+            (Ok(r), Ok(b)) => (r, b),
+            _ => std::process::exit(1),
+        };
+        let mut app = App::new(lang);
+        app.dev = device_state();
+        let mut cv = Canvas::new(W as usize, H as usize);
+        app.draw(&mut cv, &mut regular, &mut bold);
+        let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
+        for p in &cv.px {
+            out.extend_from_slice(&[p.0, p.1, p.2]);
+        }
+        let _ = std::fs::write(path, out);
+        return;
+    }
     let mut fbdev = match Framebuffer::open(&std::env::var("DROID_CHECK_FB").unwrap_or_else(|_| "/dev/fb0".into())) {
         Ok(f) => f,
         Err(e) => {
@@ -962,6 +1046,15 @@ fn main() {
         }
         if !app.scanning && app.screen != Screen::Running && app.last_status.elapsed() > Duration::from_secs(3) {
             app.request_status();
+        }
+        // 電池と Wi-Fi は 5 秒ごとに読み直す
+        if app.last_power.elapsed() >= Duration::from_secs(5) {
+            app.last_power = Instant::now();
+            let st = status::read();
+            if st != app.status {
+                app.status = st;
+                app.dirty = true;
+            }
         }
         // 通知が消える時のために、1 秒ごとにも描き直す
         if last_tick.elapsed() >= Duration::from_secs(1) {
