@@ -1,0 +1,10 @@
+[package]
+name = "droid-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+droid-check-core = { path = "../droid-check-core" }
+serde_json.workspace = true
+libc.workspace = true

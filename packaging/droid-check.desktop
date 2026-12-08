@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Android Check
+Comment=Checks a USB-connected Android with ClamAV before it goes online
+Exec=/usr/bin/droid-check-ui
+Icon=share/images/droid-check.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false

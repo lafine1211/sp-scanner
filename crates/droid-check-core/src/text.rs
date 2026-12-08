@@ -1,0 +1,112 @@
+//! 画面と CLI に出す言葉(日本語と英語)。
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Ja,
+    En,
+}
+
+impl Lang {
+    /// `LC_ALL`、`LC_MESSAGES`、`LANG` の順に見て、`ja` で始まれば日本語。
+    pub fn from_env() -> Lang {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.is_empty() {
+                    return if v.starts_with("ja") { Lang::Ja } else { Lang::En };
+                }
+            }
+        }
+        Lang::Ja
+    }
+
+    pub fn from_code(code: &str) -> Lang {
+        if code == "en" { Lang::En } else { Lang::Ja }
+    }
+}
+
+/// 見つかったことの説明。
+pub fn finding(code: &str, lang: Lang) -> &'static str {
+    let (ja, en) = match code {
+        "malware" => ("ClamAV の Android 向けの定義に当たりました", "Matched a ClamAV Android signature"),
+        "build_test_keys" => (
+            "試験用の鍵で署名されたファームウェアです(安い端末に多く、改造を防げません)",
+            "Firmware signed with public test keys",
+        ),
+        "build_debug_type" => ("開発用のビルドです", "Development build"),
+        "build_debuggable" => ("誰でも中を調べられる設定(ro.debuggable=1)のビルドです", "Debuggable build (ro.debuggable=1)"),
+        "build_insecure" => ("保護が外れたビルドです(ro.secure=0)", "Insecure build (ro.secure=0)"),
+        "verified_boot" => ("起動時の検証が通っていません", "Verified boot did not pass"),
+        "bootloader_unlocked" => ("ブートローダーのロックが外れています", "Bootloader is unlocked"),
+        "old_security_patch" => ("セキュリティパッチが 12 か月以上前です", "Security patch is 12+ months old"),
+        "no_security_patch" => ("セキュリティパッチの日付がありません", "No security patch date"),
+        "accessibility" => ("ユーザー補助(画面の読み取りと操作)が有効です", "Accessibility service enabled"),
+        "notification_listener" => ("通知を読めるアプリです", "Can read notifications"),
+        "device_admin" => ("端末の管理アプリです", "Device admin app"),
+        "install_unknown_apps" => ("ほかのアプリを入れる許可があります", "Allowed to install other apps"),
+        "unusual_system_app" => (
+            "メーカー名とも Google とも関係のない名前のシステムのアプリです",
+            "System app with an unfamiliar name",
+        ),
+        "sideloaded" => ("Play ストア以外から入ったアプリです", "Installed outside the Play Store"),
+        "app_info" => ("アプリの情報", "App info"),
+        "app_permission" => ("注意の要る権限", "Sensitive permission"),
+        "large_hash_only" => (
+            "大きいファイルは、ファイル全体のハッシュの定義だけで照らしました(中身の定義は使っていません)",
+            "Large files were checked against whole-file hash signatures only",
+        ),
+        "hash_fallback" => (
+            "メモリが足りないか ClamAV が失敗したため、ハッシュの定義だけで照らしたファイルがあります",
+            "Some files were checked with hash signatures only (low memory or ClamAV failed)",
+        ),
+        "unreadable" => ("読めなかったファイルがあります(調べていません)", "Some files could not be read (not scanned)"),
+        _ => ("", ""),
+    };
+    if ja.is_empty() {
+        return "";
+    }
+    if lang == Lang::Ja { ja } else { en }
+}
+
+pub fn level(level: crate::Level, lang: Lang) -> &'static str {
+    use crate::Level::*;
+    match (level, lang) {
+        (Danger, Lang::Ja) => "危険",
+        (Warn, Lang::Ja) => "注意",
+        (Info, Lang::Ja) => "確認",
+        (Danger, Lang::En) => "DANGER",
+        (Warn, Lang::En) => "WARN",
+        (Info, Lang::En) => "CHECK",
+    }
+}
+
+/// 失敗の説明(画面の通知と CLI)。
+pub fn error(code: &str, lang: Lang) -> &'static str {
+    let (ja, en) = match code {
+        "no_device" => (
+            "Android がつながっていません。左側の USB Switch を Host にして、左側の USB-A につなぎます",
+            "No Android. Set the USB Switch to Host and use the left USB-A port",
+        ),
+        "unauthorized" => ("Android の画面で USB デバッグを許可してください", "Allow USB debugging on the Android"),
+        "many_devices" => ("Android を 1 台だけつないでください", "Connect only one Android"),
+        "not_ready" => ("Android の準備ができていません", "The Android is not ready"),
+        "no_android_db" => (
+            "定義がありません。droid-check build-db を実行します",
+            "No signatures. Run droid-check build-db",
+        ),
+        "no_clamav_db" => (
+            "ClamAV の定義がありません。sudo freshclam を実行します",
+            "No ClamAV database. Run sudo freshclam",
+        ),
+        "missing_tool" => ("必要なコマンドがありません(adb、clamscan、sigtool)", "A required tool is missing (adb, clamscan, sigtool)"),
+        "package_not_found" => ("そのアプリは入っていません", "That app is not installed"),
+        "cancelled" => ("取り消しました", "Cancelled"),
+        "bad_password" => ("パスワードが違います", "Wrong password"),
+        "freshclam_failed" => (
+            "ClamAV の定義を更新できませんでした(ネットにつながっているか確かめます)",
+            "Could not update ClamAV (check the network)",
+        ),
+        "timeout" => ("Android から返事がありません", "The Android did not answer"),
+        _ => ("うまくいきませんでした", "Something went wrong"),
+    };
+    if lang == Lang::Ja { ja } else { en }
+}
