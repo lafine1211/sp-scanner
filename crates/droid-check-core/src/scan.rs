@@ -98,8 +98,16 @@ impl Estimator {
         Some((h + s) as u64)
     }
 
-    /// 済んだ量の割合(逆戻りしない)。時間の見込みは eta() で別に出す。
+    /// 済んだ割合。残り時間が見積もれたら、かかった時間の割合で出す(ハッシュは速く、ClamAV は
+    /// 遅いので、量の割合だと「56% なのに残り 18 分」のように残り時間とかみ合わない)。
+    /// 見積もれる前(最初の数ファイル)は、量の割合で出す。
     pub fn percent(&self) -> u32 {
+        let spent = self.hash_secs + self.stream_secs;
+        if let Some(eta) = self.eta() {
+            if spent + eta as f64 > 0.0 {
+                return ((100.0 * spent / (spent + eta as f64)) as u32).min(99);
+            }
+        }
         let total = (self.hash_total + self.stream_total).max(1);
         ((100 * (self.hashed + self.streamed)) / total).min(99) as u32
     }
@@ -339,7 +347,8 @@ mod tests {
         e.stream_secs = 0.5; // 200 B/s
         // 残り: ハッシュ 800/100 = 8 秒、流す 900/200 = 4.5 秒
         assert_eq!(e.eta(), Some(12));
-        assert_eq!(e.percent(), 15); // (200 + 100) / 2000
+        // かかった 2.5 秒と残り 12 秒から
+        assert_eq!(e.percent(), (100.0 * 2.5 / 14.5) as u32);
         // 大きなファイルがなければ、流す速さだけで出る
         let e = Estimator { stream_total: 1000, streamed: 500, stream_secs: 5.0, ..Default::default() };
         assert_eq!(e.eta(), Some(5));

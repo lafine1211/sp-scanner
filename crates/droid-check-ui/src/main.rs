@@ -470,8 +470,12 @@ impl App {
             Msg::Scan(Event::Device { model }) => {
                 self.dev = DeviceState::Ready { serial: String::new(), model };
             }
-            Msg::Scan(Event::Progress(p)) => {
+            Msg::Scan(Event::Progress(mut p)) => {
                 if self.progress.phase != "cancel" {
+                    // 見積もりが変わっても、画面の % は前より下げない
+                    if p.phase == "scan" && self.progress.phase == "scan" {
+                        p.percent = p.percent.max(self.progress.percent);
+                    }
                     self.progress = p;
                 }
             }
