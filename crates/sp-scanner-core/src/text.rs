@@ -47,6 +47,18 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
             "メーカー名とも Google とも関係のない名前のシステムのアプリです",
             "System app with an unfamiliar name",
         ),
+        "unusual_system_app_updated" => (
+            "システムのアプリですが、実体が /data/app/ にあります(更新された、または差し替えられたものです。更新元を確かめます)",
+            "System app whose APK is in /data/app/ (updated or replaced; check where the update came from)",
+        ),
+        "unusual_system_app_platform_signed" => (
+            "名前は見慣れませんが、端末の本体(Android)と同じ署名のシステムのアプリです(メーカーの本体のアプリ)",
+            "Unfamiliar names, but signed with the same key as the platform (the maker's own apps)",
+        ),
+        "unusual_system_app_overlay" => (
+            "コードを持たない設定の差し替え(オーバーレイ)です",
+            "Resource-only overlays (no code)",
+        ),
         "sideloaded" => ("Play ストア以外から入ったアプリです", "Installed outside the Play Store"),
         "app_info" => ("アプリの情報", "App info"),
         "app_permission" => ("注意の要る権限", "Sensitive permission"),
