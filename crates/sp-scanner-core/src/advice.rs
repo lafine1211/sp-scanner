@@ -148,10 +148,13 @@ pub fn decide(kind: Kind, high: bool, app: Option<&EvApp>) -> Decision {
         return Decision::AskOwner;
     }
     let mut reasons = Vec::new();
-    match app.map(|a| a.installer.as_str()) {
-        Some(PLAY_STORE) => {}
-        Some(i) if !i.is_empty() => reasons.push(Reason::InstallerNotPlay),
-        _ => reasons.push(Reason::InstallerUnknown),
+    // 出荷時の領域のシステムのアプリは、入れた元が空なのが普通なので、入れた元は /data/app/ の更新版のときだけ使う
+    if kind == Kind::UserApp || app.is_some_and(|a| a.updated) {
+        match app.map(|a| a.installer.as_str()) {
+            Some(PLAY_STORE) => {}
+            Some(i) if !i.is_empty() => reasons.push(Reason::InstallerNotPlay),
+            _ => reasons.push(Reason::InstallerUnknown),
+        }
     }
     if app.is_some_and(|a| !a.permissions.is_empty() || !a.special_access.is_empty()) {
         reasons.push(Reason::SensitivePermissions);
@@ -522,6 +525,16 @@ mod tests {
         assert_eq!(decide(Kind::UserApp, false, Some(&app("com.x.store", false, false))), Remove(vec![InstallerNotPlay]));
         assert_eq!(decide(Kind::UserApp, false, Some(&app(PLAY_STORE, true, false))), Remove(vec![SensitivePermissions]));
         assert_eq!(decide(Kind::SystemApp, false, Some(&app(PLAY_STORE, false, true))), Remove(vec![SensitivePermissions]));
+        // 出荷時のシステムのアプリ: 入れた元が空でも、入れた元の規則は使わない
+        assert_eq!(decide(Kind::SystemApp, false, Some(&app("", false, false))), VerifyOnline);
+        assert_eq!(decide(Kind::SystemApp, false, Some(&app("", true, false))), Remove(vec![SensitivePermissions]));
+        assert_eq!(decide(Kind::SystemApp, true, Some(&app("", false, false))), Remove(vec![]));
+        // 更新版は、入れた元を使う
+        let mut upd = app("", false, false);
+        upd.updated = true;
+        assert_eq!(decide(Kind::SystemApp, false, Some(&upd)), Remove(vec![InstallerUnknown]));
+        upd.installer = PLAY_STORE.into();
+        assert_eq!(decide(Kind::SystemApp, false, Some(&upd)), VerifyOnline);
         assert_eq!(decide(Kind::UserApp, false, Some(&app("", true, true))), Remove(vec![InstallerUnknown, SensitivePermissions]));
         assert_eq!(decide(Kind::Framework, true, None), NoRule);
         assert_eq!(decide(Kind::Unknown, false, None), AskOwner);

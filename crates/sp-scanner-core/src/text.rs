@@ -375,6 +375,8 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
         }
         "advice_system_app" => {
             source(&mut line);
+            line(if ja { "  ・端末の動作に必要なアプリを外すと、電話や画面が使えなくなることがあります。外す前に、パッケージ名がどのアプリか確かめてください。" }
+                 else { "  - Removing an app the device needs can make the phone or screen unusable. Before removing, check which app the package name is." });
             line(if ja { "  ・システムのアプリは、root なしでは完全には消せません。利用者から外すには、次のコマンドを実行してください。" }
                  else { "  - A system app cannot be fully removed without root. To remove it for your user, run the command below yourself." });
             for n in names(&f.subject) {
@@ -548,6 +550,19 @@ mod advice_tests {
         let s = with_ev("advice_system_app", "medium", vec![("/data/app/s/base.apk", "com.s", "medium", None)], vec![a]);
         let b = advice_body(&s, Lang::Ja);
         assert!(b.contains("場所: システムのアプリ(/data/app/ の更新版)") && b.contains("pm uninstall --user 0 com.s"));
+        assert!(b.contains("理由: 入れた元が不明です。"));
+        // 出荷時の領域で、入れた元が空、権限なし、medium は、SHA-256 を調べる分岐になる
+        let mut a = app("com.s", "", &[]);
+        a.system = true;
+        let s = with_ev("advice_system_app", "medium", vec![("/system/app/S/S.apk", "com.s", "medium", Some("ef56"))], vec![a]);
+        let b = advice_body(&s, Lang::Ja);
+        assert!(b.contains("場所: システムのアプリ(出荷時の領域)") && b.contains("複数のエンジンが検出していれば") && !b.contains("理由: 入れた元"));
+        // 警告は、外す手順の前に出す(high も medium も、英語も)
+        for c in ["high", "medium"] {
+            let b = advice_body(&with_ev("advice_system_app", c, vec![("/system/app/S/S.apk", "com.s", c, None)], vec![app("com.s", "", &[])]), Lang::Ja);
+            assert!(b.find("電話や画面が使えなくなることがあります").unwrap() < b.find("pm uninstall --user 0").unwrap());
+        }
+        assert!(advice_body(&s, Lang::En).contains("phone or screen unusable"));
         // Android 本体は、アプリ単位の規則を使わない
         let fw = with_ev("advice_framework", "medium", vec![("/system/lib64/libandroid_runtime.so", "framework", "medium", Some("cd34"))], vec![]);
         let b = advice_body(&fw, Lang::Ja);
