@@ -1,7 +1,8 @@
 //! 調べ方を選んで調べる。進み具合と推定の残り時間を知らせ、取り消しを受け付ける。
 //!
 //! microSD には書かない。小さなファイルは `adb exec-out cat` で ClamAV に直接流し、大きなファイルは
-//! 端末の上で MD5 を計算して、ファイル全体のハッシュの定義と照らす。
+//! 端末の上で MD5 と SHA-256 を計算して(端末に sha256sum がなければ、流してホストで計算して)、
+//! ファイル全体のハッシュの定義と照らす。
 
 use crate::adb::{pick_device, Shell};
 use crate::checks;
@@ -136,7 +137,13 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     }
     let t0 = Instant::now();
     let db = crate::db_dir();
-    let mut rep = Report { mode: mode.name().into(), signatures: clam::db_signatures(&db), ..Default::default() };
+    let mut rep = Report {
+        mode: mode.name().into(),
+        signatures: clam::db_signatures(&db),
+        signatures_elf: clam::db_elf_signatures(&db),
+        signatures_extra: clam::db_extra_signatures(&db),
+        ..Default::default()
+    };
     if rep.signatures == 0 {
         return Err(CheckError::new("no_android_db", db.display().to_string()));
     }
@@ -206,11 +213,8 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     let all_paths: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
     // 読めないファイルは大きさが返らない(調べられないので、数えて知らせる)
     let sizes = device::remote_sizes(&adb, &all_paths);
-    let unreadable = targets.iter().filter(|t| !sizes.contains_key(&t.0)).count() as u64;
+    let unreadable = report_unreadable(&targets, &sizes, &mut rep);
     rep.skipped_files = unreadable;
-    if unreadable > 0 {
-        rep.add(Level::Info, "unreadable", unreadable.to_string(), "");
-    }
     let (large, small): (Vec<_>, Vec<_>) =
         targets.iter().filter(|t| sizes.contains_key(&t.0)).partition(|t| sizes[&t.0] > STREAM_MAX);
     let mut est = Estimator {
@@ -221,25 +225,29 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     };
     emit(Event::Progress(est.progress()));
     let hashdb = clam::HashDb::load(&db);
+    let want = device::Want { md5: hashdb.has_md5(), sha256: hashdb.has_sha256(), device_sha256sum: hashdb.has_sha256() && device::has_sha256sum(&adb) };
 
     // 小さなファイル 1 つを ClamAV に流して調べる(すべての定義を使う)。メモリが足りないときと、
     // ClamAV が失敗したときは、そのファイルだけハッシュで照らす(調べ全体は止めない)
     let mut hash_fallback = 0u64;
+    let mut elf_degraded = 0u64;
     let stream_one = |remote: &String, owner: &String, est: &mut Estimator, rep: &mut Report,
-                      emit: &mut dyn FnMut(Event), fallback: &mut u64| {
+                      emit: &mut dyn FnMut(Event), fallback: &mut u64, degraded: &mut u64| {
         let size = sizes[remote];
         let t = Instant::now();
-        let streamed = if clam::stream_fits(size, clam::mem_available()) {
-            clam::scan_stream(&db, &adb.serial, remote, Duration::from_secs(600)).ok()
-        } else {
-            None
-        };
+        // ネイティブのファイルには ELF 向けの定義も読ませる。メモリが足りなければ Android 向けだけに戻す
+        let native = device::file_kind(remote) == device::FileKind::Native;
+        let plan = clam::plan_db(&db, native, size, clam::mem_available());
+        if native && matches!(&plan, Some(p) if !p.elf) && db.join("elf").is_dir() {
+            *degraded += 1;
+        }
+        let streamed = plan.and_then(|p| clam::scan_stream(&p.dirs, &adb.serial, remote, Duration::from_secs(600)).ok());
         let hits = match streamed {
             Some(h) => h,
             None => {
                 *fallback += 1;
-                let sums = device::remote_md5(&adb, std::slice::from_ref(remote));
-                sums.get(remote).and_then(|m| hashdb.lookup(m, size)).map(|s| vec![s.to_string()]).unwrap_or_default()
+                let sums = device::remote_hashes(&adb, std::slice::from_ref(remote), want);
+                sums.get(remote).and_then(|h| hashdb.lookup_any(h, size)).map(|s| vec![s.to_string()]).unwrap_or_default()
             }
         };
         est.stream_secs += t.elapsed().as_secs_f64();
@@ -257,7 +265,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     let first = small.len().min(3);
     for (remote, owner) in &small[..first] {
         check_cancel()?;
-        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback);
+        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback, &mut elf_degraded);
         emit(Event::Progress(est.progress()));
     }
 
@@ -266,7 +274,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         check_cancel()?;
         let t = Instant::now();
         let paths: Vec<String> = part.iter().map(|t| t.0.clone()).collect();
-        let sums = device::remote_md5(&adb, &paths);
+        let sums = device::remote_hashes(&adb, &paths, want);
         est.hash_secs += t.elapsed().as_secs_f64();
         for (remote, owner) in part {
             let size = sizes[remote];
@@ -274,7 +282,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
             est.done_files += 1;
             rep.scanned_files += 1;
             rep.scanned_bytes += size;
-            if let Some(sig) = sums.get(remote).and_then(|m| hashdb.lookup(m, size)) {
+            if let Some(sig) = sums.get(remote).and_then(|h| hashdb.lookup_any(h, size)) {
                 rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
                 emit(Event::Found { package: owner.clone(), signature: sig.to_string(), path: remote.clone() });
             }
@@ -290,7 +298,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     let mut last_emit = Instant::now();
     for (remote, owner) in &small[first..] {
         check_cancel()?;
-        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback);
+        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback, &mut elf_degraded);
         if last_emit.elapsed().as_millis() >= 500 {
             last_emit = Instant::now();
             emit(Event::Progress(est.progress()));
@@ -298,6 +306,9 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     }
     if hash_fallback > 0 {
         rep.add(Level::Info, "hash_fallback", hash_fallback.to_string(), "");
+    }
+    if elf_degraded > 0 {
+        rep.add(Level::Info, "elf_db_skipped", elf_degraded.to_string(), "");
     }
     let total = est.hash_total + est.stream_total;
     emit(Event::Progress(Progress {
@@ -311,6 +322,35 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     }));
     rep.seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
+}
+
+/// 読めなかった対象(root でない adb では、読めないファイルがある)を、種類ごとに数えて報告に足す。
+/// 「当たりなし」が「安全」と読まれないよう、ライブラリ、アプリ、設定を分けて出す。返すのは合計。
+pub fn report_unreadable(
+    targets: &[(String, String)],
+    sizes: &std::collections::BTreeMap<String, u64>,
+    rep: &mut Report,
+) -> u64 {
+    use device::{file_kind, FileKind};
+    let mut by: [(&'static str, Vec<&str>); 3] = [("unreadable_native", vec![]), ("unreadable_app", vec![]), ("unreadable_config", vec![])];
+    for (path, _) in targets.iter().filter(|t| !sizes.contains_key(&t.0)) {
+        let i = match file_kind(path) {
+            FileKind::Native => 0,
+            FileKind::App => 1,
+            FileKind::Config => 2,
+        };
+        by[i].1.push(path);
+    }
+    let mut total = 0;
+    for (code, paths) in by {
+        if paths.is_empty() {
+            continue;
+        }
+        total += paths.len() as u64;
+        let sample = paths.iter().take(3).map(|p| p.rsplit('/').next().unwrap_or(p)).collect::<Vec<_>>().join(", ");
+        rep.add(Level::Info, code, paths.len().to_string(), sample);
+    }
+    total
 }
 
 /// 端末の情報(調べずに表示するだけ)。ビルドの情報と、アプリの数。
@@ -360,5 +400,24 @@ mod tests {
             assert_eq!(Mode::parse(m.name()), Some(m));
         }
         assert_eq!(Mode::parse("x"), None);
+    }
+
+    #[test]
+    fn unreadable_files_are_reported_by_kind() {
+        let targets: Vec<(String, String)> = [
+            "/vendor/lib64/libsecret.so",
+            "/vendor/lib64/libother.so",
+            "/data/app/x/base.apk",
+            "/system/etc/init/a.rc",
+            "/system/lib64/libc.so",
+        ]
+        .iter()
+        .map(|p| (p.to_string(), "o".to_string()))
+        .collect();
+        let sizes: std::collections::BTreeMap<String, u64> = [("/system/lib64/libc.so".to_string(), 10)].into();
+        let mut rep = Report::default();
+        assert_eq!(report_unreadable(&targets, &sizes, &mut rep), 4);
+        let got: Vec<(&str, &str)> = rep.findings.iter().map(|f| (f.code, f.subject.as_str())).collect();
+        assert_eq!(got, vec![("unreadable_native", "2"), ("unreadable_app", "1"), ("unreadable_config", "1")]);
     }
 }

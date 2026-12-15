@@ -7,6 +7,12 @@ use std::time::Duration;
 /// 端末の上でコマンドを動かす口。試験用の偽物と、本物の adb がある。
 pub trait Shell {
     fn shell(&self, command: &str, timeout_secs: u64) -> String;
+
+    /// 端末のファイルを流して、ホストの側で SHA-256 を計算する(端末に sha256sum がないとき用。
+    /// 端末には何も書かない)。できなければ None。
+    fn sha256_stream(&self, _path: &str, _timeout_secs: u64) -> Option<String> {
+        None
+    }
 }
 
 pub struct Adb {
@@ -18,6 +24,48 @@ impl Shell for Adb {
         run(&["adb", "-s", &self.serial, "shell", command], Duration::from_secs(timeout_secs), None)
             .map(|o| o.stdout)
             .unwrap_or_default()
+    }
+
+    fn sha256_stream(&self, path: &str, timeout_secs: u64) -> Option<String> {
+        self.sha256_via_cat(path, timeout_secs)
+    }
+}
+
+impl Adb {
+    fn sha256_via_cat(&self, path: &str, timeout_secs: u64) -> Option<String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("adb")
+            .args(["-s", &self.serial, "exec-out", "cat", path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut out = child.stdout.take()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut h = crate::sha256::Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        let ok = loop {
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            match out.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    h.update(&buf[..n]);
+                    total += n as u64;
+                }
+                Err(_) => break false,
+            }
+        };
+        if !ok {
+            let _ = child.kill();
+        }
+        let status = child.wait().ok()?;
+        // 読めなかったファイルは、adb が失敗で終わるか、何も流れてこない
+        (ok && status.success() && total > 0).then(|| h.finish_hex())
     }
 }
 

@@ -28,6 +28,10 @@ pub struct Report {
     pub scanned_bytes: u64,
     pub skipped_files: u64,
     pub signatures: u64,
+    /// ELF 向けの定義の件数(ネイティブのファイルにだけ使う)
+    pub signatures_elf: u64,
+    /// 利用者の追加の定義の件数
+    pub signatures_extra: u64,
     pub seconds: f64,
 }
 

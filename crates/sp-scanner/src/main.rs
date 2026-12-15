@@ -1,7 +1,7 @@
 //! sp-scanner の CLI。画面のない機械(Raspberry Pi Zero など)で使う。
 //!
 //!   sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
-//!   sp-scanner build-db     ClamAV の定義から Android 向けの定義を作る
+//!   sp-scanner build-db     ClamAV の定義から Android 向けと ELF 向けの定義を作る(追加の定義も取り込む)
 //!   sp-scanner status       USB でつないだ Android の状態
 //!   sp-scanner packages     入っているアプリ(アプリ検査で選ぶ名前)
 
@@ -80,21 +80,25 @@ fn print_report(rep: &Report, lang: Lang) {
     if ja {
         println!("  アプリ: システム {} / 利用者 {}", d("packages_system"), d("packages_user"));
         println!(
-            "  調べたファイル {}({} MB)、読めなかったファイル {}、定義 {} 件、{:.0} 秒",
+            "  調べたファイル {}({} MB)、読めなかったファイル {}、定義 {} 件(ELF 向け {}、追加 {})、{:.0} 秒",
             rep.scanned_files,
             rep.scanned_bytes / 1_048_576,
             rep.skipped_files,
             rep.signatures,
+            rep.signatures_elf,
+            rep.signatures_extra,
             rep.seconds
         );
     } else {
         println!("  Apps: system {} / user {}", d("packages_system"), d("packages_user"));
         println!(
-            "  scanned {} files ({} MB), unreadable {}, {} signatures, {:.0} s",
+            "  scanned {} files ({} MB), unreadable {}, {} signatures (ELF {}, extra {}), {:.0} s",
             rep.scanned_files,
             rep.scanned_bytes / 1_048_576,
             rep.skipped_files,
             rep.signatures,
+            rep.signatures_elf,
+            rep.signatures_extra,
             rep.seconds
         );
     }
@@ -109,7 +113,7 @@ fn print_report(rep: &Report, lang: Lang) {
     } else if !rep.findings.iter().any(|f| f.code == "malware") {
         println!(
             "{}",
-            if ja { "ClamAV の Android 向けの定義に当たったファイルはありません。" } else { "No file matched a ClamAV Android signature." }
+            if ja { "ClamAV の定義に当たったファイルはありません(安全の証明ではありません)。" } else { "No file matched a ClamAV signature (this is not proof of safety)." }
         );
     }
 }
@@ -135,17 +139,35 @@ fn main() {
         libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
     let code = match args.first().map(String::as_str) {
-        Some("build-db") => match clam::build_db(&sp_scanner_core::db_dir()) {
-            Ok(n) => {
-                if lang == Lang::Ja {
-                    println!("Android 向けの定義 {n} 件を {} に作りました", sp_scanner_core::db_dir().display());
-                } else {
-                    println!("Wrote {n} Android signatures to {}", sp_scanner_core::db_dir().display());
+        Some("build-db") => {
+            let extra = sp_scanner_core::extra_db_dir();
+            match clam::build_db(&sp_scanner_core::db_dir(), extra.as_deref()) {
+                Ok(st) => {
+                    let dir = sp_scanner_core::db_dir();
+                    if lang == Lang::Ja {
+                        println!("Android 向けの定義 {} 件、ELF 向けの定義 {} 件を {} に作りました", st.android, st.elf, dir.display());
+                        match &extra {
+                            Some(e) => println!("追加の定義({}): {} 件を読み込みました", e.display(), st.ext),
+                            None => println!("追加の定義: 設定なし(SP_SCANNER_EXTRA_DB か extra_db= で指定できます)"),
+                        }
+                        for i in &st.ext_ignored {
+                            eprintln!("無視した追加の定義: {i}");
+                        }
+                    } else {
+                        println!("Wrote {} Android and {} ELF signatures to {}", st.android, st.elf, dir.display());
+                        match &extra {
+                            Some(e) => println!("Extra signatures ({}): {} loaded", e.display(), st.ext),
+                            None => println!("Extra signatures: not configured (SP_SCANNER_EXTRA_DB or extra_db=)"),
+                        }
+                        for i in &st.ext_ignored {
+                            eprintln!("ignored extra signature: {i}");
+                        }
+                    }
+                    0
                 }
-                0
+                Err(e) => fail(&e, lang),
             }
-            Err(e) => fail(&e, lang),
-        },
+        }
         Some("status") => {
             match device_state() {
                 DeviceState::Ready { serial, model } => println!("ready\t{serial}\t{model}"),

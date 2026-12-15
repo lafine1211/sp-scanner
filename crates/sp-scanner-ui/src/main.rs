@@ -116,6 +116,8 @@ fn t(key: &str, lang: Lang) -> &'static str {
         "sigs.building" => ("定義を作っています", "Building signatures"),
         "sigs.built" => ("定義を作りました: ", "Signatures built: "),
         "sigs.unit" => (" 件", ""),
+        "sigs.extra" => ("追加 ", "extra "),
+        "sigs.elf" => ("ELF 向け ", "ELF "),
         _ => ("", ""),
     };
     if lang == Lang::Ja {
@@ -159,7 +161,15 @@ fn save_lang(lang: Lang) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&p, format!("language={}\n", if lang == Lang::Ja { "ja" } else { "en" }));
+    // extra_db= など、ほかの行は残す
+    let mut text: String = std::fs::read_to_string(&p)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().starts_with("language="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    text.push_str(&format!("language={}\n", if lang == Lang::Ja { "ja" } else { "en" }));
+    let _ = std::fs::write(&p, text);
 }
 
 /// つなぎ方の手順。
@@ -311,7 +321,7 @@ enum Msg {
     Scan(Event),
     Done(Box<Result<Report, sp_scanner_core::CheckError>>),
     Info(Result<std::collections::BTreeMap<String, String>, String>),
-    Built(Result<u64, String>),
+    Built(Result<(u64, u64), String>),
     /// パスワードなしで更新できなかった(パスワードを聞く)
     NeedPassword,
 }
@@ -493,7 +503,15 @@ impl App {
             Msg::Built(r) => {
                 self.building = false;
                 match r {
-                    Ok(n) => self.toast(format!("{}{n}{}", t("sigs.built", self.lang), t("sigs.unit", self.lang)), GREEN),
+                    Ok((n, ext)) => {
+                        let unit = t("sigs.unit", self.lang);
+                        let msg = if ext > 0 {
+                            format!("{}{n}{unit} + {}{ext}{unit}", t("sigs.built", self.lang), t("sigs.extra", self.lang))
+                        } else {
+                            format!("{}{n}{unit}", t("sigs.built", self.lang))
+                        };
+                        self.toast(msg, GREEN)
+                    }
                     Err(code) => self.toast(text::error(&code, self.lang), RED),
                 }
             }
@@ -861,7 +879,10 @@ impl App {
                     Ok(()) => {}
                 }
             }
-            let r = sp_scanner_core::clam::build_db(&sp_scanner_core::db_dir()).map_err(|e| e.code.to_string());
+            let extra = sp_scanner_core::extra_db_dir();
+            let r = sp_scanner_core::clam::build_db(&sp_scanner_core::db_dir(), extra.as_deref())
+                .map(|st| (st.android + st.elf, st.ext))
+                .map_err(|e| e.code.to_string());
             let _ = tx.send(Msg::Built(r));
         });
     }
@@ -904,6 +925,16 @@ impl App {
             f.draw(cv, 8, 44, t("sigs.none", lang), 12, ORANGE, W - 16);
         } else {
             f.draw(cv, 160, 27, &format!("{n}{}", t("sigs.unit", lang)), 12, TEXT, W - 168);
+            let db = sp_scanner_core::db_dir();
+            let line = format!(
+                "{}{}{u}   {}{}{u}",
+                t("sigs.elf", lang),
+                sp_scanner_core::clam::db_elf_signatures(&db),
+                t("sigs.extra", lang),
+                sp_scanner_core::clam::db_extra_signatures(&db),
+                u = t("sigs.unit", lang)
+            );
+            f.draw(cv, 8, 44, &line, 12, TEXT, W - 16);
         }
         f.draw(cv, 8, 66, t("sigs.clamav", lang), 12, GREY, W - 16);
         for (k, (name, date, ver)) in sp_scanner_core::clam::clamav_versions().iter().enumerate() {

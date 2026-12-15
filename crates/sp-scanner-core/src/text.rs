@@ -27,7 +27,7 @@ impl Lang {
 /// 見つかったことの説明。
 pub fn finding(code: &str, lang: Lang) -> &'static str {
     let (ja, en) = match code {
-        "malware" => ("ClamAV の Android 向けの定義に当たりました", "Matched a ClamAV Android signature"),
+        "malware" => ("ClamAV の定義に当たりました", "Matched a ClamAV signature"),
         "build_test_keys" => (
             "試験用の鍵で署名されたファームウェアです(安い端末に多く、改造を防げません)",
             "Firmware signed with public test keys",
@@ -59,6 +59,22 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
             "Some files were checked with hash signatures only (low memory or ClamAV failed)",
         ),
         "unreadable" => ("読めなかったファイルがあります(調べていません)", "Some files could not be read (not scanned)"),
+        "unreadable_native" => (
+            "読めなかったライブラリ・実行ファイルがあります(調べていません。当たりなしでも、安全とは言えません)",
+            "Some libraries/binaries could not be read (not scanned; no match does not mean safe)",
+        ),
+        "unreadable_app" => (
+            "読めなかったアプリ(APK)があります(調べていません。当たりなしでも、安全とは言えません)",
+            "Some apps (APK) could not be read (not scanned; no match does not mean safe)",
+        ),
+        "unreadable_config" => (
+            "読めなかった init の設定があります(調べていません)",
+            "Some init config files could not be read (not scanned)",
+        ),
+        "elf_db_skipped" => (
+            "メモリが足りず、ELF 向けの定義を使わずに調べたネイティブのファイルがあります",
+            "Some native files were checked without the ELF signatures (low memory)",
+        ),
         _ => ("", ""),
     };
     if ja.is_empty() {

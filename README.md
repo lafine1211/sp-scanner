@@ -15,15 +15,18 @@ Android is a trademark of Google LLC.
 | クイック | ビルドの情報(試験用の鍵での署名、セキュリティパッチの日付など)、特別な権限(ユーザー補助、通知の読み取り、端末の管理、ほかのアプリを入れる許可)、Play ストア以外から入ったアプリ、メーカーとも Google とも関係のない名前のシステムのアプリ。ファイルは調べない |
 | ユーザー領域のみ | クイックの内容と、利用者が入れたアプリの APK |
 | アプリ検査 | 選んだアプリの APK と、版、入れた元、注意の要る権限 |
-| デフォルト | クイックの内容と、利用者のアプリ、見慣れない名前のシステムのアプリ、アプリの起動に使う Android 本体のファイル(`libandroid_runtime.so`、`app_process`) |
-| ディープ | システムの領域のすべての APK と `/system/framework` |
+| デフォルト | クイックの内容と、利用者のアプリ、見慣れない名前のシステムのアプリ、アプリの起動に使う Android 本体の主要なファイル(`/system/lib`・`lib64` の `libandroid_runtime.so` `libart.so` `libc.so` `libbinder.so` など数個、`app_process` `init` `linker` などの実行ファイル、`init.rc`) |
+| ディープ | システムの領域のすべての APK と `/system/framework`、`/system` `/system_ext` `/vendor` `/product` `/odm` の `lib*` の `.so`(2 階層まで)、`bin` の実行ファイル(別名のリンクを除く)、`etc/init` の `*.rc` |
 
-ClamAV の Android 向けの定義に当たらなくても、端末が安全とは限りません。定義に載っていないマルウェアは見つけられません。
+定義に当たらなくても、端末が安全とは限りません。定義に載っていないマルウェアは見つけられません。root でない adb では、読めないファイルがあります。読めなかったライブラリ・実行ファイルと、読めなかったアプリ(APK)は、種類を分けて結果に出します。これらは調べていないので、「当たりなし」を安全と読まないでください。
 
 ## microSD に書かない作り
 
-- 端末のファイルは本体に写しません。32 MB 以下のファイルは `adb exec-out cat` で ClamAV に直接流します(ClamAV の作業の置き場所はメモリの上の `/tmp`)。それより大きいファイルは、端末の上の `md5sum` で計算したハッシュを、ファイル全体のハッシュの定義と照らします。
-- ClamAV の定義を全部読むと、CardputerZero のメモリ(352 MB)に入りません。ClamAV の定義のファイルから、名前が Android 向けの定義(約 1 万 4000 件、約 1 MB)だけを抜き出して使います。抜き出すときも、定義のファイルを展開せずにそのまま読みます。
+- 端末のファイルは本体に写しません。32 MB 以下のファイルは `adb exec-out cat` で ClamAV に直接流します(ClamAV の作業の置き場所はメモリの上の `/tmp`)。それより大きいファイル(と、メモリが足りないときや ClamAV が失敗したときの 1 ファイル)は、ファイル全体のハッシュの定義(MD5 と SHA256)と照らします。ハッシュは端末の `md5sum` `sha256sum` で計算します。端末に `sha256sum` がなければ、ファイルを流してこの本体で SHA256 を計算します(端末には何も書きません)。SHA1 の定義は使いません。
+- ClamAV の定義を全部読むと(約 350 万件)、CardputerZero のメモリ(352 MB)に入りません。ClamAV の定義のファイルから、名前で絞った定義だけを抜き出して使います。抜き出すときも、定義のファイルを展開せずにそのまま読みます。
+  - `Andr.` `Android.` で始まる定義(約 1 万 4000 件。ClamAV が約 25 MB)。APK を含め、すべてのファイルに使います。
+  - `Unix.` `Linux.` `Multios.` で始まる ELF 向けの定義(約 3 万 9000 件)。ライブラリ(`.so`)と `bin` の実行ファイルだけに使います。APK には使わないので、APK の誤検知は増えません。足すと ClamAV は約 59 MB、読み込みは約 0.4 秒です(ClamAV 1.5.5 で測定)。
+  - メモリが足りないときは、ELF 向けを使わず、Android 向けだけで調べ、結果に「ELF 向けの定義を使わなかったファイルの数」を出します。
 - 実機(CardputerZero、Android 16 の端末、799 ファイル 13.4 GB)のデフォルトで、約 20 分、メモリは最大 139 MB、microSD への書き込みは 3.3 MB でした(同じ時間に入れたパッケージの分を含みます)。
 
 ## つなぎ方(CardputerZero)
@@ -46,6 +49,15 @@ sp-scanner build-db            # Android 向けの定義を作る(画面の「�
 
 `adb`、`clamav`、`fonts-noto-cjk` はパッケージの依存として入ります。ClamAV の定義の自動の更新(`clamav-freshclam` のサービス)は、定義を確かめるときに全部をメモリに読むため、メモリの少ない本体では止めておくことをおすすめします。
 
+## 追加の定義(同梱しません)
+
+自分で用意した定義を足せます。何も同梱しておらず、置かなければ使いません。
+
+- 置く場所は、環境変数 `SP_SCANNER_EXTRA_DB`、または設定ファイル(`~/.config/sp-scanner/sp-scanner.conf`、`/etc/sp-scanner.conf`)の `extra_db=/path/to/dir` で指定します。
+- 形式は ClamAV の `.hdb` `.hsb` `.ldb` `.ndb` と、YARA の `.yar` `.yara`(ClamAV が読める範囲)です。
+- `sp-scanner build-db` が検査して、読み込めた件数を出します。画面の「定義」にも件数が出ます。壊れた行やファイルだけを理由つきで無視して、全体は止めません。空のファイルは使いません(ClamAV は空の定義ファイルで読み込み全体が失敗するため)。
+- 追加の定義は、APK にもネイティブのファイルにも使います。誤検知は、置いた定義の質で決まります。
+
 ## コマンド(画面のない機械)
 
 ```sh
@@ -55,7 +67,7 @@ sp-scanner scan --mode quick|user|app|default|deep  # 調べ方を選ぶ
 sp-scanner scan --mode app --package com.example.app
 sp-scanner scan --json                              # 結果を JSON で
 sp-scanner packages                                 # 入っているアプリ
-sp-scanner build-db                                 # Android 向けの定義を作る
+sp-scanner build-db                                 # Android 向けと ELF 向けの定義を作る(追加の定義も取り込む)
 ```
 
 進み具合と推定の残り時間は、標準エラー出力に出します。Ctrl-C で取り消せます。終了コードは、定義に当たったら 2、失敗したら 3、取り消したら 130 です。
