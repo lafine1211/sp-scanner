@@ -220,12 +220,40 @@ impl Drop for Workdir {
     }
 }
 
-/// 一時の置き場所の親。
-pub fn temp_base() -> (PathBuf, bool) {
+/// 一時の置き場所の親と、置き場所がメモリの上か、取り出しに使ってよいか。
+/// 既定の `/tmp` は、メモリの上のファイルシステム(tmpfs か ramfs)のときだけ使う。ディスクや microSD の上なら
+/// 使わない(書き込みで寿命を縮めないため)。そのときは、取り出さずに、ハッシュだけで照らす。
+/// `SP_SCANNER_TMP` で置き場所を指定したときは、利用者の選択なので、そのまま使う。
+pub fn temp_base() -> (PathBuf, bool, bool) {
     match std::env::var_os("SP_SCANNER_TMP").filter(|p| !p.is_empty()) {
-        Some(p) => (PathBuf::from(p), false),
-        None => (PathBuf::from(clam::SCAN_TEMP), true),
+        Some(p) => (PathBuf::from(p), false, true),
+        None => {
+            let base = PathBuf::from(clam::SCAN_TEMP);
+            let ram = ram_backed(&base);
+            (base, true, ram)
+        }
     }
+}
+
+/// そのパスがあるファイルシステムが、メモリの上(tmpfs か ramfs)か。`/proc/mounts` で一番長く合う場所を見る。
+/// 読めなければ(Linux 以外を含む)false。
+pub fn ram_backed(path: &Path) -> bool {
+    let Ok(real) = fs::canonicalize(path) else { return false };
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else { return false };
+    ram_backed_in(&mounts, &real)
+}
+
+fn ram_backed_in(mounts: &str, real: &Path) -> bool {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mounts.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(_), Some(point), Some(fstype)) = (f.next(), f.next(), f.next()) else { continue };
+        let point = point.replace("\\040", " ");
+        if real.starts_with(&point) && best.map_or(true, |(l, _)| point.len() >= l) {
+            best = Some((point.len(), fstype));
+        }
+    }
+    matches!(best, Some((_, "tmpfs" | "ramfs")))
 }
 
 /// 前に強制終了されて残った置き場所(持ち主のプロセスがもういないもの)を消す。
@@ -349,6 +377,16 @@ pub fn run_batches(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ram_backed_follows_the_longest_mount() {
+        let m = "rootfs / ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sda2 /tmp/disk ext4 rw 0 0\n";
+        assert!(super::ram_backed_in(m, std::path::Path::new("/tmp")));
+        assert!(super::ram_backed_in(m, std::path::Path::new("/tmp/x/y")));
+        assert!(!super::ram_backed_in(m, std::path::Path::new("/tmp/disk/a")));
+        assert!(!super::ram_backed_in(m, std::path::Path::new("/home/u")));
+        assert!(!super::ram_backed_in("", std::path::Path::new("/tmp")));
+    }
+
     use super::*;
     use std::cell::RefCell;
 

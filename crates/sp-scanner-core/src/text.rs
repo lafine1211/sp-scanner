@@ -50,6 +50,10 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
         "sideloaded" => ("Play ストア以外から入ったアプリです", "Installed outside the Play Store"),
         "app_info" => ("アプリの情報", "App info"),
         "app_permission" => ("注意の要る権限", "Sensitive permission"),
+        "tmp_not_ram" => (
+            "一時の置き場所(/tmp)がメモリの上ではないので、microSD やディスクを傷めないよう、ファイルを取り出さずに、ハッシュだけで照らしました。SP_SCANNER_TMP で置き場所を指定すると、取り出して検査します",
+            "The temp location (/tmp) is not in memory, so to spare the microSD or disk, files were not extracted and were checked by hashes only. Set SP_SCANNER_TMP to choose a location and extract files",
+        ),
         "large_hash_only" => (
             "メモリや一時の置き場所に入らない大きなファイルは、ファイル全体のハッシュの定義だけで照らしました(中身の定義は使っていません)",
             "Files too large for the available memory/temp space were checked against whole-file hash signatures only",

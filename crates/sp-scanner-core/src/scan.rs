@@ -224,7 +224,10 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     emit(Event::Progress(est.progress()));
     let hashdb = clam::HashDb::load(&db);
     let want = device::Want { md5: hashdb.has_md5(), sha256: hashdb.has_sha256(), device_sha256sum: hashdb.has_sha256() && device::has_sha256sum(&adb) };
-    let (base, tmp_is_ram) = batch::temp_base();
+    let (base, tmp_is_ram, tmp_allowed) = batch::temp_base();
+    if !tmp_allowed {
+        rep.add(Level::Info, "tmp_not_ram", base.display().to_string(), "");
+    }
     batch::clean_stale(&base);
     let fetcher = batch::AdbFetcher { serial: adb.serial.clone() };
     let scanner = batch::ClamScanner { dbs: Default::default() };
@@ -253,6 +256,9 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     // バッチで使える持ち分と定義の組を、いまのメモリで決める。ELF 向けの定義を足した組が入らなければ、
     // Android 向けだけに戻す。
     let probe = |native: bool| -> Option<(batch::Budget, clam::DbPlan)> {
+        if !tmp_allowed {
+            return None;
+        }
         let avail = clam::mem_available();
         let free = batch::free_bytes(&base);
         clam::db_choices(&db, native)

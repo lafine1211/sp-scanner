@@ -23,6 +23,7 @@ Android is a trademark of Google LLC.
 ## microSD に書かない作り
 
 - 端末には何も書きません(読み取りだけ)。ファイルは `adb exec-out cat` で、本体のメモリの上の `/tmp` に少しずつ取り出し(microSD には書きません)、バッチ(最大 128 MB。最初は 16 MB)ごとに `clamscan` を 1 回だけ動かして調べます。ファイルごとに ClamAV を起動して定義を読み直すことはありません。取り出したファイルは、終わっても、失敗しても、Ctrl-C で止めても消します(強制終了で残ったものは、次の実行のはじめに消します)。置き場所は環境変数 `SP_SCANNER_TMP` で変えられます。
+- 一時の置き場所の `/tmp` が、メモリの上(tmpfs か ramfs)でないとき(ディスクや microSD の上のとき)は、ファイルを取り出さず、ファイル全体のハッシュだけで照らします(結果に理由を出します)。`SP_SCANNER_TMP` で置き場所を指定したときだけ、その場所を使います。検査中に microSD へ書くのは、利用者が `build-db` を実行したときの定義のファイル(約 5 MB)と、`freshclam` が更新する ClamAV の定義だけです。
 - 32 MB を超えるファイルも、バイト列の定義で調べます。ただし、取り出したファイルと ClamAV 自身(定義の読み込み)とほかのアプリの余り(40 MB)が、いまの空きメモリと `/tmp` の空きに収まるときだけです。収まらない大きなファイル、取り出せなかったファイル、ClamAV が失敗したファイルは、ファイル全体のハッシュの定義(MD5 と SHA256)だけで照らし、その数と容量を結果に出します。ハッシュは端末の `md5sum` `sha256sum` で計算します。端末に `sha256sum` がなければ、ファイルを流してこの本体で SHA256 を計算します。SHA1 の定義は使いません。
 - ClamAV の定義を全部読むと(約 350 万件)、CardputerZero のメモリ(352 MB)に入りません。ClamAV の定義のファイルから、名前で絞った定義だけを抜き出して使います。抜き出すときも、定義のファイルを展開せずにそのまま読みます。
   - `Andr.` `Android.` で始まる定義(約 1 万 4000 件。ClamAV が約 25 MB)。APK を含め、すべてのファイルに使います。
@@ -44,7 +45,7 @@ Android is a trademark of Google LLC.
 ## 入れ方
 
 ```sh
-sudo apt install ./sp-scanner_0.2.1_arm64.deb
+sudo apt install ./sp-scanner_0.2.2_arm64.deb
 sudo freshclam                 # ClamAV の定義を取ってくる(画面の「定義」からもできます)
 sp-scanner build-db            # Android 向けの定義を作る(画面の「定義」からもできます)
 ```
