@@ -119,8 +119,8 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
             "メモリが足りず、ELF 向けの定義を使わずに調べたネイティブのファイルがあります",
             "Some native files were checked without the ELF signatures (low memory)",
         ),
-        "advice_user_app" => ("対処: 利用者のアプリを取り除きます", "What to do: remove the user app"),
-        "advice_system_app" => ("対処: システムのアプリを外します", "What to do: remove the system app"),
+        "advice_user_app" => ("対処: 利用者のアプリを取り除いてください", "What to do: remove the user app"),
+        "advice_system_app" => ("対処: システムのアプリを利用者から外してください", "What to do: remove the system app"),
         "advice_framework" => ("対処: Android 本体のファイルです", "What to do: an Android core file matched"),
         "advice_unknown_place" => ("対処: 当たった場所の種類を判定できませんでした", "What to do: the kind of location is unknown"),
         _ => ("", ""),
@@ -179,13 +179,13 @@ pub fn error(code: &str, lang: Lang) -> &'static str {
 pub fn advice_short(code: &str, confidence: Option<&str>, lang: Lang) -> &'static str {
     let high = confidence == Some("high");
     let (ja, en) = match (code, high) {
-        ("advice_user_app", true) => ("既知のマルウェアと同じです。アプリを消します", "Known malware. Remove the app"),
-        ("advice_user_app", false) => ("似た部分があります。入れた元を確かめて、消します", "Similar to malware. Check the source, then remove"),
-        ("advice_system_app", true) => ("既知のマルウェアと同じです。利用者から外します", "Known malware. Remove it for your user"),
-        ("advice_system_app", false) => ("似た部分があります。入れた元を確かめて、外します", "Similar to malware. Check the source, then remove"),
-        ("advice_framework", true) => ("既知のマルウェアと同じです。ファームウェアを書き直します", "Known malware. Reflash the firmware"),
-        ("advice_framework", false) => ("似た部分があります。ファームウェアを書き直します", "Similar to malware. Reflash the firmware"),
-        ("advice_unknown_place", _) => ("場所が不明です。名前を確かめて、アプリなら消します", "Unknown place. Check the name; remove if an app"),
+        ("advice_user_app", true) => ("既知のマルウェアと同じです。アプリを消してください", "Known malware. Remove the app"),
+        ("advice_user_app", false) => ("似た部分があります。入れた元を確かめて、消してください", "Similar to malware. Check the source, then remove"),
+        ("advice_system_app", true) => ("既知のマルウェアと同じです。利用者から外してください", "Known malware. Remove it for your user"),
+        ("advice_system_app", false) => ("似た部分があります。入れた元を確かめて、外してください", "Similar to malware. Check the source, then remove"),
+        ("advice_framework", true) => ("既知のマルウェアと同じです。ファームウェアを書き直してください", "Known malware. Reflash the firmware"),
+        ("advice_framework", false) => ("似た部分があります。ファームウェアを書き直してください", "Similar to malware. Reflash the firmware"),
+        ("advice_unknown_place", _) => ("場所が不明です。名前を確かめて、アプリなら消してください", "Unknown place. Check the name; remove if an app"),
         _ => ("", ""),
     };
     if lang == Lang::Ja { ja } else { en }
@@ -210,9 +210,11 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
     } else {
         "  - The name has special characters; use the Settings screen (no command is shown)."
     };
+    line(if ja { "  ・この検査は、端末に何も書かず、何も消しません。次の手順は、自分で行ってください。" }
+         else { "  - This scan changes nothing on the device. Do the steps below yourself." });
     line(match (high, ja) {
-        (true, true) => "  ・既知のマルウェアと同じファイルです。取り除きます。",
-        (false, true) => "  ・既知のマルウェアに似た部分があります。取り除きます。",
+        (true, true) => "  ・既知のマルウェアと同じファイルです。取り除いてください。",
+        (false, true) => "  ・既知のマルウェアに似た部分があります。取り除いてください。",
         (true, false) => "  - The file is identical to known malware. Remove it.",
         (false, false) => "  - Part of it resembles known malware. Remove it.",
     });
@@ -221,7 +223,7 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
         if high || f.code == "advice_framework" {
             return;
         }
-        line(if ja { "  ・取り除く前に、入れた元を確かめます。Play ストアなど正規の配布元から、自分で入れたものかを見ます。" }
+        line(if ja { "  ・取り除く前に、入れた元を確かめてください。Play ストアなど正規の配布元から、自分で入れたものかを見てください。" }
              else { "  - Before removing, check where it came from: did you install it yourself from a legitimate source such as the Play Store?" });
         for l in f.detail.lines().filter(|l| *l != "updated") {
             let (n, inst) = l.split_once('\t').unwrap_or((l, ""));
@@ -232,17 +234,17 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
     match f.code {
         "advice_user_app" => {
             source(&mut line);
-            line(if ja { "  ・アンインストールします。設定のアプリの画面から、または次のコマンドで、自分で行います(自動では行いません)。" }
+            line(if ja { "  ・アンインストールしてください。設定のアプリの画面から、または次のコマンドで行えます。" }
                  else { "  - Uninstall it. Do it yourself from Settings > Apps or with the command below (nothing is done automatically)." });
             for n in names(&f.subject) {
                 if is_shell_safe(n) { line(&format!("      adb shell pm uninstall {n}")); } else { line(manual); }
             }
-            line(if ja { "  ・そのアプリが触れた可能性のあるものを見直します。パスワードの変更と、不審な権限(ユーザー補助、端末の管理)の確認です。" }
+            line(if ja { "  ・そのアプリが触れた可能性のあるものを見直してください。パスワードの変更と、不審な権限(ユーザー補助、端末の管理)の確認です。" }
                  else { "  - Review what the app may have touched: change passwords and check suspicious permissions (accessibility, device admin)." });
         }
         "advice_system_app" => {
             source(&mut line);
-            line(if ja { "  ・システムのアプリは、root なしでは完全には消せません。利用者から外すには、次のコマンドを自分で実行します。" }
+            line(if ja { "  ・システムのアプリは、root なしでは完全には消せません。利用者から外すには、次のコマンドを実行してください。" }
                  else { "  - A system app cannot be fully removed without root. To remove it for your user, run the command below yourself." });
             for n in names(&f.subject) {
                 if is_shell_safe(n) {
@@ -264,10 +266,10 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
                 line("  ・アプリの起動に使う Android 本体のファイルです(すべてのアプリの起動の際に動く)。アプリ単位では取り除けません。");
                 line("  ・初期化(ファクトリーリセット)をしても、システム領域には効きません。");
                 line("  ・対処は次のとおりです。");
-                line("      1. メーカーの正規のファームウェアを書き直す(ブートローダーが開けられ、正規の配布元がある場合)。");
-                line("      2. 出荷時から入っていた場合は、同じメーカーのファームウェアでは同じものが入るので、買い替えを考える(信頼できるメーカーの機種)。");
-                line("  ・それまでは、銀行・決済・2 段階認証・パスワードの入力をその端末でしません。");
-                line("    ネットから外します(Wi-Fi とモバイル通信を切る)。使ったアカウントのパスワードは、別の端末から変更します。");
+                line("      1. メーカーの正規のファームウェアを書き直してください(ブートローダーが開けられ、正規の配布元がある場合)。");
+                line("      2. 出荷時から入っていた場合は、同じメーカーのファームウェアでは同じものが入るので、買い替えを考えてください(信頼できるメーカーの機種)。");
+                line("  ・それまでは、銀行・決済・2 段階認証・パスワードの入力を、その端末でしないでください。");
+                line("    ネットから外してください(Wi-Fi とモバイル通信を切る)。使ったアカウントのパスワードは、別の端末から変更してください。");
             } else {
                 line("  - This is an Android core file used to start apps (it runs whenever any app starts). It cannot be removed per app.");
                 line("  - A factory reset does not touch the system partition.");
@@ -279,7 +281,7 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
             }
         }
         _ => {
-            line(if ja { "  ・場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールします。" }
+            line(if ja { "  ・場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールしてください。" }
                  else { "  - The kind of location could not be determined. Check the package name and, if it is a user app, uninstall it." });
             for n in names(&f.subject) {
                 if is_shell_safe(n) { line(&format!("      adb shell pm uninstall {n}")); } else { line(manual); }
