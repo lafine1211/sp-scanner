@@ -42,7 +42,7 @@ Android is a trademark of Google LLC.
 ## 入れ方
 
 ```sh
-sudo apt install ./sp-scanner_0.1.0_arm64.deb
+sudo apt install ./sp-scanner_0.2.0_arm64.deb
 sudo freshclam                 # ClamAV の定義を取ってくる(画面の「定義」からもできます)
 sp-scanner build-db            # Android 向けの定義を作る(画面の「定義」からもできます)
 ```
