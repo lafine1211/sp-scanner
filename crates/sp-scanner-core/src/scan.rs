@@ -403,7 +403,7 @@ pub fn scan(mode: Mode, packages: &[String], zip: bool, cancel: &AtomicBool, emi
         done_bytes: total,
         total_bytes: total,
     }));
-    crate::advice::add_advice(&mut rep, &pkgs);
+    crate::advice::add_advice(&mut rep, &pkgs, &adb);
     rep.seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
 }

@@ -318,32 +318,50 @@ pub fn check_unusual_system_apps(sh: &dyn Shell, info: &BTreeMap<String, String>
     found
 }
 
-/// アプリ検査:版、入れた元、持っている注意の要る権限。
-pub fn app_details(sh: &dyn Shell, pkg: &Package, rep: &mut Report) {
-    let out = sh.shell(&format!("dumpsys package {}", pkg.name), 60);
-    let version = out
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("versionName="))
-        .unwrap_or("?")
-        .to_string();
+/// 注意の要る権限から外す、ほとんどのアプリが持つ権限(判断の材料では数えない)。
+pub const ORDINARY_PERMISSIONS: &[&str] = &["android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.QUERY_ALL_PACKAGES"];
+
+/// `dumpsys package` から読んだ、アプリの版と権限。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppFacts {
+    pub version: Option<String>,
+    /// 与えられている権限(`SENSITIVE_PERMISSIONS` のうち)
+    pub granted: BTreeSet<String>,
+    /// 求めている権限(`SENSITIVE_PERMISSIONS` のうち)
+    pub requested: BTreeSet<String>,
+}
+
+pub fn parse_app_facts(dump: &str) -> AppFacts {
+    let version = dump.lines().find_map(|l| l.trim().strip_prefix("versionName=")).map(String::from);
     let mut granted = BTreeSet::new();
     let mut requested = BTreeSet::new();
-    for l in out.lines() {
+    for l in dump.lines() {
         let t = l.trim();
         if let Some((perm, rest)) = t.split_once(": granted=") {
-            if rest.starts_with("true") {
+            if rest.starts_with("true") && SENSITIVE_PERMISSIONS.contains(&perm) {
                 granted.insert(perm.to_string());
             }
-        } else if t.starts_with("android.permission.") && !t.contains(' ') {
+        } else if t.starts_with("android.permission.") && !t.contains(' ') && SENSITIVE_PERMISSIONS.contains(&t) {
             requested.insert(t.to_string());
         }
     }
+    AppFacts { version, granted, requested }
+}
+
+pub fn app_facts(sh: &dyn Shell, name: &str) -> AppFacts {
+    parse_app_facts(&sh.shell(&format!("dumpsys package {name}"), 60))
+}
+
+/// アプリ検査:版、入れた元、持っている注意の要る権限。
+pub fn app_details(sh: &dyn Shell, pkg: &Package, rep: &mut Report) {
+    let facts = app_facts(sh, &pkg.name);
     rep.add(
         Level::Info,
         "app_info",
         &pkg.name,
         format!(
-            "version={version} installer={} {} {}",
+            "version={} installer={} {} {}",
+            facts.version.as_deref().unwrap_or("?"),
             if pkg.installer.is_empty() { "none" } else { &pkg.installer },
             if pkg.system { "system" } else { "user" },
             pkg.path
@@ -351,9 +369,9 @@ pub fn app_details(sh: &dyn Shell, pkg: &Package, rep: &mut Report) {
     );
     for perm in SENSITIVE_PERMISSIONS {
         let short = perm.rsplit('.').next().unwrap_or(perm);
-        if granted.contains(*perm) {
+        if facts.granted.contains(*perm) {
             rep.add(Level::Warn, "app_permission", &pkg.name, format!("{short} granted"));
-        } else if requested.contains(*perm) {
+        } else if facts.requested.contains(*perm) {
             rep.add(Level::Info, "app_permission", &pkg.name, format!("{short} requested"));
         }
     }

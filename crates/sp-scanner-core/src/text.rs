@@ -195,6 +195,130 @@ fn names(subject: &str) -> Vec<&str> {
     subject.split(',').filter(|s| !s.is_empty()).collect()
 }
 
+/// 判断の材料の、注意の要る権限(ユーザー補助など)の表示名。
+fn special_label(code: &str, ja: bool) -> &str {
+    match (code, ja) {
+        ("accessibility", true) => "ユーザー補助",
+        ("accessibility", false) => "accessibility",
+        ("notification_listener", true) => "通知の読み取り",
+        ("notification_listener", false) => "notification access",
+        ("device_admin", true) => "端末の管理",
+        ("device_admin", false) => "device admin",
+        ("install_unknown_apps", true) => "ほかのアプリを入れる許可",
+        ("install_unknown_apps", false) => "install other apps",
+        _ => "",
+    }
+}
+
+fn reason_text(r: crate::advice::Reason, ja: bool) -> &'static str {
+    use crate::advice::Reason::*;
+    match (r, ja) {
+        (InstallerNotPlay, true) => "入れた元が Play ストア以外です",
+        (InstallerNotPlay, false) => "it was not installed from the Play Store",
+        (InstallerUnknown, true) => "入れた元が不明です",
+        (InstallerUnknown, false) => "the installer is unknown",
+        (SensitivePermissions, true) => "注意の要る権限を持っています",
+        (SensitivePermissions, false) => "it holds sensitive permissions",
+    }
+}
+
+/// 判断の材料(当たった定義、ファイルと SHA-256、持ち主のアプリ、判断の目安)の行。
+pub fn evidence_lines(f: &crate::Finding, lang: Lang) -> Vec<String> {
+    use crate::advice::{decide, kind_of_code, Decision, PLAY_STORE};
+    let Some(ev) = &f.evidence else { return vec![] };
+    let ja = lang == Lang::Ja;
+    let kind = kind_of_code(f.code);
+    let mut o: Vec<String> = Vec::new();
+    o.push(if ja { "  ・判断の材料" } else { "  - Evidence to decide with" }.into());
+    // 1. 定義
+    o.push(if ja { "    当たった定義:" } else { "    Matched definitions:" }.into());
+    for sig in &ev.signatures {
+        let high = ev.files.iter().any(|x| &x.signature == sig && x.confidence == "high");
+        let why = match (high, ja) {
+            (true, true) => "確かさ high。ファイル全体が、定義のマルウェアと同じです。",
+            (false, true) => "確かさ medium。ファイルの一部が、定義のマルウェアに特徴的なコードと一致しました(同じ系統の別の版かもしれません)。",
+            (true, false) => "confidence high. The whole file is identical to the malware in the definition.",
+            (false, false) => "confidence medium. A part of the file matches code characteristic of the malware in the definition (it may be another version of the same family).",
+        };
+        o.push(format!("      {sig}: {why}"));
+    }
+    // 2. ファイル
+    o.push(if ja { "    当たったファイル:" } else { "    Matched files:" }.into());
+    let unknown = if ja { "不明" } else { "unknown" };
+    for x in &ev.files {
+        o.push(format!("      {}", x.location));
+        let whole = x.location.contains('!');
+        let label = match (whole, ja) {
+            (true, true) => "SHA-256(APK 全体)",
+            (true, false) => "SHA-256 (whole APK)",
+            (false, _) => "SHA-256",
+        };
+        o.push(format!("        {label}: {}", x.sha256.as_deref().unwrap_or(unknown)));
+    }
+    if ev.files.iter().any(|x| x.sha256.is_some()) {
+        o.push(
+            if ja { "      この SHA-256 を VirusTotal など、ほかの検査サービスで検索すると、ほかの検査エンジンの結果が分かります。この検査は、何も送信しません。" }
+            else { "      Search this SHA-256 on VirusTotal or another scanning service to see other engines' results. This scan sends nothing." }
+                .into(),
+        );
+    }
+    // 3. 持ち主のアプリ
+    if !ev.apps.is_empty() {
+        o.push(if ja { "    持ち主のアプリ:" } else { "    Owner app:" }.into());
+        for a in &ev.apps {
+            o.push(format!("      {}", a.package));
+            o.push(format!("        {}: {}", if ja { "版" } else { "version" }, a.version.as_deref().unwrap_or(unknown)));
+            let inst = if a.installer.is_empty() {
+                unknown.to_string()
+            } else if a.installer == PLAY_STORE {
+                format!("{} ({})", a.installer, if ja { "Play ストア" } else { "Play Store" })
+            } else {
+                a.installer.clone()
+            };
+            o.push(format!("        {}: {inst}", if ja { "入れた元" } else { "installed by" }));
+            let mut perms: Vec<String> = a.permissions.clone();
+            perms.extend(a.special_access.iter().map(|c| special_label(c, ja).to_string()));
+            o.push(format!(
+                "        {}: {}",
+                if ja { "注意の要る権限" } else { "sensitive permissions" },
+                if perms.is_empty() { (if ja { "なし" } else { "none" }).to_string() } else { perms.join(", ") }
+            ));
+            if a.system {
+                let place = match (a.updated, ja) {
+                    (true, true) => "システムのアプリ(/data/app/ の更新版)",
+                    (false, true) => "システムのアプリ(出荷時の領域)",
+                    (true, false) => "system app (updated copy in /data/app/)",
+                    (false, false) => "system app (factory partition)",
+                };
+                o.push(format!("        {}: {place}", if ja { "場所" } else { "place" }));
+            }
+        }
+    }
+    // 4. 判断の目安
+    o.push(if ja { "    判断の目安:" } else { "    How to decide:" }.into());
+    let apps: Vec<Option<&crate::advice::EvApp>> = if ev.apps.is_empty() { vec![None] } else { ev.apps.iter().map(Some).collect() };
+    let any_high = f.confidence == Some("high");
+    for a in apps {
+        let high = a.map_or(any_high, |a| ev.app_is_high(&a.package));
+        let name = a.map(|a| format!("{}: ", a.package)).unwrap_or_default();
+        let line = match decide(kind, high, a) {
+            Decision::NoRule => (if ja { "Android 本体のファイルなので、アプリ単位の規則は使いません。当たったファイルの場所と定義名を材料に、下の手順で進めてください。" }
+                else { "This is an Android core file, so the per-app rule is not used. Use the matched file's location and the definition name, and follow the steps below." }).to_string(),
+            Decision::Remove(r) if r.is_empty() => (if ja { "取り除いてください。ファイル全体が同じなので、判断は要りません。" } else { "Remove it. The whole file is identical, so no further judgment is needed." }).to_string(),
+            Decision::Remove(r) => {
+                let why = r.iter().map(|x| reason_text(*x, ja)).collect::<Vec<_>>().join(if ja { "、" } else { ", " });
+                if ja { format!("取り除いてください。理由: {why}。") } else { format!("Remove it. Reason: {why}.") }
+            }
+            Decision::VerifyOnline => (if ja { "自分で入れた覚えがなければ、取り除いてください。覚えがあるなら、上の SHA-256 をほかの検査サービスで調べてください。複数のエンジンが検出していれば、取り除いてください。ほかのエンジンが検出していなければ、アプリは残し、次の定義の更新で当たりが消えるかを見てください。" }
+                else { "If you did not install it yourself, remove it. If you did, look up the SHA-256 above on another scanning service. If several engines detect it, remove it. If no other engine detects it, keep the app and see whether the match disappears after the next definition update." }).to_string(),
+            Decision::AskOwner => (if ja { "持ち主のアプリを入れた覚えがなければ、取り除いてください。覚えがあれば、上の入れた元、権限と SHA-256 で判断してください。" }
+                else { "If you do not remember installing the owner app, remove it. If you do, decide with its installer, permissions and the SHA-256 above." }).to_string(),
+        };
+        o.push(format!("      {name}{line}"));
+    }
+    o
+}
+
 /// 対処の案内の本文(CLI 用。複数行)。コマンドは、シェルに安全な名前のときだけ出す。
 pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
     use crate::advice::is_shell_safe;
@@ -210,17 +334,24 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
     } else {
         "  - The name has special characters; use the Settings screen (no command is shown)."
     };
+    let has_ev = f.evidence.is_some();
+    for l in evidence_lines(f, lang) {
+        line(&l);
+    }
     line(if ja { "  ・この検査は、端末に何も書かず、何も消しません。次の手順は、自分で行ってください。" }
          else { "  - This scan changes nothing on the device. Do the steps below yourself." });
-    line(match (high, ja) {
-        (true, true) => "  ・既知のマルウェアと同じファイルです。取り除いてください。",
-        (false, true) => "  ・既知のマルウェアに特徴的なコードの一部と一致しました(同じ系統の別の版かもしれません)。取り除いてください。",
-        (true, false) => "  - The file is identical to known malware. Remove it.",
-        (false, false) => "  - A part of the file matches code characteristic of known malware (it may be another version of the same family). Remove it.",
-    });
+    // 判断の材料があるときは、確かさの説明と、取り除く条件は、材料の中の判断の目安に書いてある
+    if !has_ev {
+        line(match (high, ja) {
+            (true, true) => "  ・既知のマルウェアと同じファイルです。取り除いてください。",
+            (false, true) => "  ・既知のマルウェアに特徴的なコードの一部と一致しました(同じ系統の別の版かもしれません)。取り除いてください。",
+            (true, false) => "  - The file is identical to known malware. Remove it.",
+            (false, false) => "  - A part of the file matches code characteristic of known malware (it may be another version of the same family). Remove it.",
+        });
+    }
     // 似ているだけのときは、取り除いて困るものでないかを、入れた元で確かめる
     let source = |line: &mut dyn FnMut(&str)| {
-        if high || f.code == "advice_framework" {
+        if high || has_ev || f.code == "advice_framework" {
             return;
         }
         line(if ja { "  ・取り除く前に、入れた元を確かめてください。Play ストアなど正規の配布元から、自分で入れたものかを見てください。" }
@@ -299,7 +430,7 @@ mod advice_tests {
     use crate::{Finding, Level};
 
     fn f(code: &'static str, subject: &str, detail: &str, conf: &'static str) -> Finding {
-        Finding { level: Level::Info, code, subject: subject.into(), detail: detail.into(), confidence: Some(conf) }
+        Finding { level: Level::Info, code, subject: subject.into(), detail: detail.into(), confidence: Some(conf), evidence: None }
     }
 
     #[test]
@@ -349,5 +480,82 @@ mod advice_tests {
                 assert!(b.contains("設定の画面から操作してください"));
             }
         }
+    }
+
+    fn with_ev(code: &'static str, conf: &'static str, files: Vec<(&str, &str, &'static str, Option<&str>)>, apps: Vec<crate::advice::EvApp>) -> Finding {
+        use crate::advice::{EvFile, Evidence};
+        let files: Vec<EvFile> = files
+            .into_iter()
+            .map(|(loc, pkg, c, sha)| EvFile { location: loc.into(), package: pkg.into(), signature: "Test.Dummy".into(), confidence: c, sha256: sha.map(String::from) })
+            .collect();
+        let subject = apps.iter().map(|a| a.package.clone()).collect::<Vec<_>>().join(",");
+        let mut fd = f(code, &subject, "", conf);
+        fd.evidence = Some(Evidence { signatures: vec!["Test.Dummy".into()], files, apps });
+        fd
+    }
+
+    fn app(name: &str, inst: &str, perms: &[&str]) -> crate::advice::EvApp {
+        crate::advice::EvApp {
+            package: name.into(),
+            version: Some("1.0".into()),
+            installer: inst.into(),
+            system: false,
+            updated: false,
+            permissions: perms.iter().map(|s| s.to_string()).collect(),
+            special_access: vec![],
+        }
+    }
+
+    #[test]
+    fn evidence_block_high_and_medium() {
+        let h = with_ev("advice_user_app", "high", vec![("/data/app/a/base.apk", "com.a", "high", Some("ab12"))], vec![app("com.a", "com.android.vending", &[])]);
+        let b = advice_body(&h, Lang::Ja);
+        assert!(b.starts_with("  ・判断の材料"));
+        assert!(b.contains("Test.Dummy: 確かさ high。ファイル全体が、定義のマルウェアと同じです。"));
+        assert!(b.contains("SHA-256: ab12") && b.contains("何も送信しません") && b.contains("VirusTotal"));
+        assert!(b.contains("入れた元: com.android.vending (Play ストア)") && b.contains("版: 1.0") && b.contains("注意の要る権限: なし"));
+        assert!(b.contains("com.a: 取り除いてください。ファイル全体が同じなので、判断は要りません。"));
+        assert!(b.contains("adb shell pm uninstall com.a\n"));
+        assert!(!b.contains("かもしれません"));
+        // medium: 逃げの言い回しは、確かさの説明の 1 か所だけ
+        let m = with_ev("advice_user_app", "medium", vec![("/data/app/a/base.apk!classes.dex", "com.a", "medium", Some("ab12"))], vec![app("com.a", "com.android.vending", &[])]);
+        let b = advice_body(&m, Lang::Ja);
+        assert_eq!(b.matches("かもしれません").count(), 1);
+        assert!(b.contains("確かさ medium。ファイルの一部が") && b.contains("SHA-256(APK 全体): ab12"));
+        assert!(b.contains("複数のエンジンが検出していれば、取り除いてください") && b.contains("次の定義の更新で当たりが消えるか"));
+        assert!(!b.contains("入れた元を確かめてください"));
+        let e = advice_body(&m, Lang::En);
+        assert!(e.contains("whole APK") && e.contains("If several engines detect it, remove it") && e.contains("sends nothing"));
+        assert_eq!(e.matches("may be another version").count(), 1);
+    }
+
+    #[test]
+    fn evidence_decision_lines() {
+        let m = |apps| with_ev("advice_user_app", "medium", vec![("/data/app/a/base.apk", "com.a", "medium", None)], apps);
+        // SHA-256 が取れない
+        let b = advice_body(&m(vec![app("com.a", "com.android.vending", &[])]), Lang::Ja);
+        assert!(b.contains("SHA-256: 不明") && !b.contains("何も送信しません"));
+        // 入れた元が空は不明、取り除く
+        let b = advice_body(&m(vec![app("com.a", "", &[])]), Lang::Ja);
+        assert!(b.contains("入れた元: 不明") && b.contains("取り除いてください。理由: 入れた元が不明です。"));
+        // 権限あり
+        let b = advice_body(&m(vec![app("com.a", "com.android.vending", &["READ_SMS"])]), Lang::Ja);
+        assert!(b.contains("注意の要る権限: READ_SMS") && b.contains("理由: 注意の要る権限を持っています。"));
+        // システムのアプリの更新版
+        let mut a = app("com.s", "", &[]);
+        a.system = true;
+        a.updated = true;
+        let s = with_ev("advice_system_app", "medium", vec![("/data/app/s/base.apk", "com.s", "medium", None)], vec![a]);
+        let b = advice_body(&s, Lang::Ja);
+        assert!(b.contains("場所: システムのアプリ(/data/app/ の更新版)") && b.contains("pm uninstall --user 0 com.s"));
+        // Android 本体は、アプリ単位の規則を使わない
+        let fw = with_ev("advice_framework", "medium", vec![("/system/lib64/libandroid_runtime.so", "framework", "medium", Some("cd34"))], vec![]);
+        let b = advice_body(&fw, Lang::Ja);
+        assert!(b.contains("アプリ単位の規則は使いません") && !b.contains("持ち主のアプリ:") && b.contains("ファクトリーリセット"));
+        // 場所が判定できない
+        let q = with_ev("advice_unknown_place", "medium", vec![("/weird/x.apk", "com.q", "medium", None)], vec![app("com.q", "", &[])]);
+        assert!(advice_body(&q, Lang::Ja).contains("入れた覚えがなければ、取り除いてください。覚えがあれば"));
+        // LCD の短い文は変えない
+        assert!(advice_short("advice_user_app", Some("medium"), Lang::Ja).contains("入れた元を確かめて"));
     }
 }
