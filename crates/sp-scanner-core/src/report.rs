@@ -17,6 +17,9 @@ pub struct Finding {
     pub code: &'static str,
     pub subject: String,
     pub detail: String,
+    /// 当たり(`malware`)の確かさ。`high` はファイル全体のハッシュの一致、`medium` はバイト列や論理署名の一致
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -37,7 +40,11 @@ pub struct Report {
 
 impl Report {
     pub fn add(&mut self, level: Level, code: &'static str, subject: impl Into<String>, detail: impl Into<String>) {
-        self.findings.push(Finding { level, code, subject: subject.into(), detail: detail.into() });
+        self.findings.push(Finding { level, code, subject: subject.into(), detail: detail.into(), confidence: None });
+    }
+
+    pub fn add_malware(&mut self, owner: &str, sig: &str, remote: &str, confidence: &'static str) {
+        self.findings.push(Finding { level: Level::Danger, code: "malware", subject: owner.into(), detail: format!("{sig} {remote}"), confidence: Some(confidence) });
     }
 
     pub fn count(&self, level: Level) -> usize {

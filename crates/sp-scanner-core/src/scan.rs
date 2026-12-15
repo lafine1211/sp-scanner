@@ -246,7 +246,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
                 rep.scanned_files += 1;
                 rep.scanned_bytes += size;
                 if let Some(sig) = sums.get(remote).and_then(|h| hashdb.lookup_any(h, size)) {
-                    rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
+                    rep.add_malware(owner, sig, remote, "high");
                     emit(Event::Found { package: owner.clone(), signature: sig.to_string(), path: remote.clone() });
                 }
             }
@@ -314,7 +314,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
                     elf_degraded += 1;
                 }
                 for sig in sigs {
-                    rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
+                    rep.add_malware(owner, sig, remote, clam::confidence(&db, &hashdb, sig));
                     emit(Event::Found { package: owner.clone(), signature: sig.clone(), path: remote.clone() });
                 }
             }
@@ -360,8 +360,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         done_bytes: total,
         total_bytes: total,
     }));
-    let system_pkgs: std::collections::BTreeSet<String> = pkgs.iter().filter(|p| p.system).map(|p| p.name.clone()).collect();
-    crate::advice::add_advice(&mut rep, &system_pkgs);
+    crate::advice::add_advice(&mut rep, &pkgs);
     rep.seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
 }

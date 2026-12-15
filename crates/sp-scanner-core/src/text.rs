@@ -79,10 +79,10 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
             "メモリが足りず、ELF 向けの定義を使わずに調べたネイティブのファイルがあります",
             "Some native files were checked without the ELF signatures (low memory)",
         ),
-        "advice_user_app" => ("対処: 利用者のアプリが当たりました", "What to do: a user app matched"),
-        "advice_system_app" => ("対処: システムのアプリが当たりました", "What to do: a system app matched"),
-        "advice_framework" => ("対処: Android 本体のファイルが当たりました", "What to do: an Android core file matched"),
-        "advice_common" => ("対処: 当たりが出たときの注意", "What to do: notes on a match"),
+        "advice_user_app" => ("対処: 利用者のアプリを取り除きます", "What to do: remove the user app"),
+        "advice_system_app" => ("対処: システムのアプリを外します", "What to do: remove the system app"),
+        "advice_framework" => ("対処: Android 本体のファイルです", "What to do: an Android core file matched"),
+        "advice_unknown_place" => ("対処: 当たった場所の種類を判定できませんでした", "What to do: the kind of location is unknown"),
         _ => ("", ""),
     };
     if ja.is_empty() {
@@ -135,13 +135,17 @@ pub fn error(code: &str, lang: Lang) -> &'static str {
     if lang == Lang::Ja { ja } else { en }
 }
 
-/// 対処の案内の短い説明(画面用。2 行に収まる長さ)。
-pub fn advice_short(code: &str, lang: Lang) -> &'static str {
-    let (ja, en) = match code {
-        "advice_user_app" => ("アプリを消し、パスワードと権限を見直します", "Remove the app; review passwords and permissions"),
-        "advice_system_app" => ("完全には消せません。外し方は CLI の結果にあります", "Cannot be fully removed; see CLI output"),
-        "advice_framework" => ("アプリ単位では取り除けません。その端末で重要な入力をしません", "Not removable per app; avoid sensitive input on it"),
-        "advice_common" => ("誤検知の可能性があります。名前と署名を確認します", "May be a false positive; check name and signature"),
+/// 対処の案内の短い説明(画面用。2 行に収まる長さ)。`confidence` は `high` か、それ以外(`medium`)。
+pub fn advice_short(code: &str, confidence: Option<&str>, lang: Lang) -> &'static str {
+    let high = confidence == Some("high");
+    let (ja, en) = match (code, high) {
+        ("advice_user_app", true) => ("既知のマルウェアと同じです。アプリを消します", "Known malware. Remove the app"),
+        ("advice_user_app", false) => ("似た部分があります。入れた元を確かめて、消します", "Similar to malware. Check the source, then remove"),
+        ("advice_system_app", true) => ("既知のマルウェアと同じです。利用者から外します", "Known malware. Remove it for your user"),
+        ("advice_system_app", false) => ("似た部分があります。入れた元を確かめて、外します", "Similar to malware. Check the source, then remove"),
+        ("advice_framework", true) => ("既知のマルウェアと同じです。ファームウェアを書き直します", "Known malware. Reflash the firmware"),
+        ("advice_framework", false) => ("似た部分があります。ファームウェアを書き直します", "Similar to malware. Reflash the firmware"),
+        ("advice_unknown_place", _) => ("場所が不明です。名前を確かめて、アプリなら消します", "Unknown place. Check the name; remove if an app"),
         _ => ("", ""),
     };
     if lang == Lang::Ja { ja } else { en }
@@ -155,6 +159,7 @@ fn names(subject: &str) -> Vec<&str> {
 pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
     use crate::advice::is_shell_safe;
     let ja = lang == Lang::Ja;
+    let high = f.confidence == Some("high");
     let mut out = String::new();
     let mut line = |s: &str| {
         out.push_str(s);
@@ -165,17 +170,38 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
     } else {
         "  - The name has special characters; use the Settings screen (no command is shown)."
     };
+    line(match (high, ja) {
+        (true, true) => "  ・既知のマルウェアと同じファイルです。取り除きます。",
+        (false, true) => "  ・既知のマルウェアに似た部分があります。取り除きます。",
+        (true, false) => "  - The file is identical to known malware. Remove it.",
+        (false, false) => "  - Part of it resembles known malware. Remove it.",
+    });
+    // 似ているだけのときは、取り除いて困るものでないかを、入れた元で確かめる
+    let source = |line: &mut dyn FnMut(&str)| {
+        if high || f.code == "advice_framework" {
+            return;
+        }
+        line(if ja { "  ・取り除く前に、入れた元を確かめます。Play ストアなど正規の配布元から、自分で入れたものかを見ます。" }
+             else { "  - Before removing, check where it came from: did you install it yourself from a legitimate source such as the Play Store?" });
+        for l in f.detail.lines().filter(|l| *l != "updated") {
+            let (n, inst) = l.split_once('\t').unwrap_or((l, ""));
+            let inst = if inst.is_empty() { if ja { "不明" } else { "unknown" } } else { inst };
+            line(&format!("      {n}: {inst}"));
+        }
+    };
     match f.code {
         "advice_user_app" => {
-            line(if ja { "  ・アンインストールすれば取り除けます。設定のアプリの画面から、または次のコマンドで、自分で行います(自動では行いません)。" }
-                 else { "  - Uninstalling the app is enough. Do it yourself from Settings > Apps or with the command below (nothing is done automatically)." });
+            source(&mut line);
+            line(if ja { "  ・アンインストールします。設定のアプリの画面から、または次のコマンドで、自分で行います(自動では行いません)。" }
+                 else { "  - Uninstall it. Do it yourself from Settings > Apps or with the command below (nothing is done automatically)." });
             for n in names(&f.subject) {
                 if is_shell_safe(n) { line(&format!("      adb shell pm uninstall {n}")); } else { line(manual); }
             }
-            line(if ja { "  ・そのアプリが触れた可能性のあるものを見直します。パスワードの変更、不審な権限(ユーザー補助、端末の管理)の確認です。" }
+            line(if ja { "  ・そのアプリが触れた可能性のあるものを見直します。パスワードの変更と、不審な権限(ユーザー補助、端末の管理)の確認です。" }
                  else { "  - Review what the app may have touched: change passwords and check suspicious permissions (accessibility, device admin)." });
         }
         "advice_system_app" => {
+            source(&mut line);
             line(if ja { "  ・システムのアプリは、root なしでは完全には消せません。利用者から外すには、次のコマンドを自分で実行します。" }
                  else { "  - A system app cannot be fully removed without root. To remove it for your user, run the command below yourself." });
             for n in names(&f.subject) {
@@ -188,7 +214,7 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
             }
             line(if ja { "  ・外すだけでは十分ではありません。同じ系統のものが、ほかにも入っている可能性があります。" }
                  else { "  - Removing it is not enough; related files may be installed elsewhere." });
-            if f.detail == "updated" {
+            if f.detail.lines().next() == Some("updated") {
                 line(if ja { "  ・/data/app/ の更新版が当たったときは、アンインストールで更新が外れ、出荷時の版に戻ります。" }
                      else { "  - If the updated copy in /data/app/ matched, uninstalling removes the update and returns to the factory version." });
             }
@@ -213,14 +239,10 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
             }
         }
         _ => {
-            if ja {
-                line("  ・ClamAV の定義に当たったという意味で、誤検知の可能性もあります。パッケージ名や署名を確認してください。");
-                line("  ・当たりなしでも安全とは限りません。");
-                line("  ・場所の種類を判定できなかったときも、確認のため、上の手順を参考にしてください。");
-            } else {
-                line("  - This means a ClamAV signature matched; it may be a false positive. Check the package name and signature.");
-                line("  - No match does not mean safe.");
-                line("  - If the kind of location could not be determined, still use the steps above as a reference.");
+            line(if ja { "  ・場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールします。" }
+                 else { "  - The kind of location could not be determined. Check the package name and, if it is a user app, uninstall it." });
+            for n in names(&f.subject) {
+                if is_shell_safe(n) { line(&format!("      adb shell pm uninstall {n}")); } else { line(manual); }
             }
         }
     }
@@ -232,33 +254,49 @@ mod advice_tests {
     use super::*;
     use crate::{Finding, Level};
 
-    fn f(code: &'static str, subject: &str, detail: &str) -> Finding {
-        Finding { level: Level::Info, code, subject: subject.into(), detail: detail.into() }
+    fn f(code: &'static str, subject: &str, detail: &str, conf: &'static str) -> Finding {
+        Finding { level: Level::Info, code, subject: subject.into(), detail: detail.into(), confidence: Some(conf) }
     }
 
     #[test]
-    fn bodies_per_kind() {
-        let u = advice_body(&f("advice_user_app", "com.a,com.b", ""), Lang::Ja);
+    fn bodies_per_kind_and_confidence() {
+        let u = advice_body(&f("advice_user_app", "com.a,com.b", "com.a\tcom.android.vending\ncom.b\t", "high"), Lang::Ja);
+        assert!(u.contains("既知のマルウェアと同じファイルです") && !u.contains("似た部分"));
         assert!(u.contains("adb shell pm uninstall com.a\n") && u.contains("pm uninstall com.b\n"));
-        let s = advice_body(&f("advice_system_app", "com.s", ""), Lang::Ja);
+        assert!(!u.contains("入れた元"));
+        let m = advice_body(&f("advice_user_app", "com.a,com.b", "com.a\tcom.android.vending\ncom.b\t", "medium"), Lang::Ja);
+        assert!(m.contains("似た部分があります") && m.contains("入れた元を確かめます"));
+        assert!(m.contains("com.a: com.android.vending") && m.contains("com.b: 不明"));
+        assert!(m.contains("pm uninstall com.a\n"));
+        let s = advice_body(&f("advice_system_app", "com.s", "com.s\t", "high"), Lang::Ja);
         assert!(s.contains("pm uninstall --user 0 com.s") && s.contains("cmd package install-existing com.s"));
         assert!(!s.contains("更新が外れ"));
-        let s = advice_body(&f("advice_system_app", "com.s", "updated"), Lang::En);
+        let s = advice_body(&f("advice_system_app", "com.s", "updated\ncom.s\t", "high"), Lang::En);
         assert!(s.contains("returns to the factory version"));
-        let fw = advice_body(&f("advice_framework", "", ""), Lang::Ja);
+        let fw = advice_body(&f("advice_framework", "", "", "medium"), Lang::Ja);
         assert!(fw.contains("ファクトリーリセット") && fw.contains("買い替え") && fw.contains("2 段階認証"));
-        let c = advice_body(&f("advice_common", "", ""), Lang::Ja);
-        assert!(c.contains("誤検知の可能性") && c.contains("安全とは限りません"));
-        for code in ["advice_user_app", "advice_system_app", "advice_framework", "advice_common"] {
-            assert!(!finding(code, Lang::Ja).is_empty() && !advice_short(code, Lang::En).is_empty());
+        assert!(!fw.contains("入れた元"));
+        let q = advice_body(&f("advice_unknown_place", "com.q", "com.q\t", "medium"), Lang::Ja);
+        assert!(q.contains("場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールします"));
+        // 共通の逃げの文言は出さない
+        for b in [&u, &m, &s, &fw, &q] {
+            assert!(!b.contains("誤検知") && !b.contains("安全とは限りません"));
         }
+        for code in ["advice_user_app", "advice_system_app", "advice_framework", "advice_unknown_place"] {
+            assert!(!finding(code, Lang::Ja).is_empty());
+            for c in [Some("high"), Some("medium")] {
+                assert!(!advice_short(code, c, Lang::En).is_empty() && !advice_short(code, c, Lang::Ja).is_empty());
+            }
+        }
+        assert!(advice_short("advice_user_app", Some("high"), Lang::Ja).contains("既知のマルウェアと同じです"));
+        assert!(advice_short("advice_user_app", Some("medium"), Lang::Ja).contains("入れた元を確かめて"));
     }
 
     #[test]
     fn unsafe_names_get_no_command() {
         for bad in ["a;reboot", "a b", "$(id)", "a`id`", "a\nb", "-x"] {
-            for code in ["advice_user_app", "advice_system_app"] {
-                let b = advice_body(&f(code, bad, ""), Lang::Ja);
+            for code in ["advice_user_app", "advice_system_app", "advice_unknown_place"] {
+                let b = advice_body(&f(code, bad, "", "high"), Lang::Ja);
                 assert!(!b.contains("adb shell"), "{bad}: {b}");
                 assert!(b.contains("設定の画面から操作してください"));
             }

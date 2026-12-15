@@ -578,6 +578,11 @@ impl HashDb {
             .or_else(|| hashes.md5.as_deref().and_then(|h| self.lookup(h, size)))
     }
 
+    /// その名前が、ハッシュの定義の名前にあるか。
+    pub fn has_name(&self, name: &str) -> bool {
+        [&self.md5, &self.sha256].iter().any(|m| m.values().any(|v| v.iter().any(|(_, n)| n == name)))
+    }
+
     pub fn has_md5(&self) -> bool {
         !self.md5.is_empty()
     }
@@ -593,6 +598,29 @@ impl HashDb {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// バイト列(ndb)と論理署名(ldb)の定義の名前に、その名前があるか(当たったときだけ呼ぶので、1 行ずつ読む)。
+pub fn has_pattern_name(db: &Path, name: &str) -> bool {
+    let mut files = vec![];
+    for kind in ["ndb", "ldb"] {
+        files.push(db.join(format!("android.{kind}")));
+        files.push(db.join("elf").join(format!("elf.{kind}")));
+    }
+    if let Ok(rd) = fs::read_dir(db.join("ext")) {
+        files.extend(rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("ndb" | "ldb"))));
+    }
+    files.iter().any(|p| {
+        fs::File::open(p).is_ok_and(|f| {
+            BufReader::new(f).lines().map_while(std::result::Result::ok).any(|l| l.split([':', ';']).next() == Some(name))
+        })
+    })
+}
+
+/// 当たりの確かさ。名前がハッシュの定義にだけあれば `high`(ファイル全体のハッシュの一致)。
+/// バイト列や論理署名の名前にもあるとき、どちらにもないときは `medium`。
+pub fn confidence(db: &Path, hashdb: &HashDb, name: &str) -> &'static str {
+    if hashdb.has_name(name) && !has_pattern_name(db, name) { "high" } else { "medium" }
 }
 
 /// 端末のファイルを `adb exec-out cat` で ClamAV に流して調べる(`dbs` は読ませる定義の場所)。当たった定義の名前を返す。
@@ -909,5 +937,20 @@ mod tests {
         assert_eq!(db.lookup("0123456789abcdef0123456789abcdef", 99), None);
         assert_eq!(db.lookup("ffffffffffffffffffffffffffffffff", 7), Some("Andr.B-1"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confidence_by_definition_kind() {
+        let db = temp("conf");
+        fs::write(db.join("android.hdb"), "0123456789abcdef0123456789abcdef:100:Andr.H-1\n0123456789abcdef0123456789abcde0:5:Andr.Both-1\n").unwrap();
+        fs::write(db.join("android.ndb"), "Andr.N-1:0:*:aabb\nAndr.Both-1:0:*:ccdd\n").unwrap();
+        fs::write(db.join("android.ldb"), "Andr.L-1;Engine:51-255,Target:0;0;aa\n").unwrap();
+        let h = HashDb::load(&db);
+        assert_eq!(confidence(&db, &h, "Andr.H-1"), "high");
+        assert_eq!(confidence(&db, &h, "Andr.N-1"), "medium");
+        assert_eq!(confidence(&db, &h, "Andr.L-1"), "medium");
+        assert_eq!(confidence(&db, &h, "Andr.Both-1"), "medium");
+        assert_eq!(confidence(&db, &h, "Unknown"), "medium");
+        let _ = fs::remove_dir_all(&db);
     }
 }

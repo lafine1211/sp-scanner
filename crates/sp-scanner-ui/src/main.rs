@@ -1009,7 +1009,7 @@ impl App {
         } else {
             let fd = sorted[self.result_sel - 1];
             if sp_scanner_core::advice::is_advice(fd.code) {
-                text::advice_short(fd.code, lang).to_string()
+                text::advice_short(fd.code, fd.confidence, lang).to_string()
             } else {
                 format!("{} {}", fd.subject, fd.detail)
             }
