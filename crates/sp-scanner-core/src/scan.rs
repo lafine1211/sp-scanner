@@ -131,7 +131,16 @@ fn phase(emit: &mut dyn FnMut(Event), name: &'static str) {
 }
 
 /// つないでいる Android を調べる。`cancel` が立ったら、抜き出したファイルを消して `cancelled` を返す。
-pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<Report> {
+/// ZIP の中身を調べるか。`deep` は常に。ほかは `--zip` のときだけ(クイックはファイルを調べない)。
+pub fn zip_enabled(mode: Mode, zip_flag: bool) -> bool {
+    match mode {
+        Mode::Quick => false,
+        Mode::Deep => true,
+        _ => zip_flag,
+    }
+}
+
+pub fn scan(mode: Mode, packages: &[String], zip: bool, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<Report> {
     if mode == Mode::App && packages.is_empty() {
         return Err(CheckError::new("no_package", ""));
     }
@@ -342,7 +351,9 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         hash_check(&late, &mut est, &mut rep, emit);
     }
     // 大きな ZIP(APK、jar)は、ファイル全体のハッシュに加えて、中のコードのエントリを 1 つずつ取り出して調べる
-    let zip_cands: Vec<&(String, String)> = large_hash.iter().copied().filter(|t| zipscan::looks_like_zip(&t.0)).collect();
+    let zip_on = zip_enabled(mode, zip);
+    let zip_cands: Vec<&(String, String)> =
+        large_hash.iter().copied().filter(|t| zip_on && zipscan::looks_like_zip(&t.0)).collect();
     let mut zs = ZipStats::default();
     let mut inspected: std::collections::BTreeSet<String> = Default::default();
     if !zip_cands.is_empty() {
@@ -366,6 +377,9 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         if n > 0 {
             rep.add(Level::Info, code, n.to_string(), "");
         }
+    }
+    if zs.dup > 0 {
+        rep.add(Level::Info, "zip_dup", zs.dup.to_string(), format!("{} MB", zs.dup_bytes / 1_048_576));
     }
     if zs.list_failed > 0 {
         rep.add(Level::Info, "zip_list_failed", zs.list_failed.to_string(), "");
@@ -401,6 +415,8 @@ struct ZipStats {
     failed: u64,
     nested: u64,
     list_failed: u64,
+    dup: u64,
+    dup_bytes: u64,
 }
 
 /// 大きな ZIP の中のコードのエントリを、端末から 1 つずつ取り出して、バッチで調べる。
@@ -423,6 +439,7 @@ fn zip_pass(
 ) -> Result<()> {
     // (ZIP の番号, エントリ, ELF 向けの定義を使うか)
     let mut items: Vec<(usize, zipscan::ZipEntry, bool)> = Vec::new();
+    let mut seen = zipscan::Seen::default();
     for (zi, (path, _)) in zips.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(CheckError::new("cancelled", ""));
@@ -437,7 +454,14 @@ fn zip_pass(
         let plan = zipscan::plan(&listing.entries);
         zs.nested += plan.nested;
         zs.failed += plan.unextractable;
-        items.extend(plan.scan.into_iter().map(|(e, native)| (zi, e, native)));
+        for (e, native) in plan.scan {
+            if seen.first(&e) {
+                items.push((zi, e, native));
+            } else {
+                zs.dup += 1;
+                zs.dup_bytes += e.size;
+            }
+        }
     }
     est.stream_total += items.iter().map(|i| i.1.size).sum::<u64>();
     emit(Event::Progress(est.progress()));
@@ -575,6 +599,91 @@ mod tests {
             self.0.borrow_mut().push(files.len());
             // 大きさ 10 のファイルに当てる(classes.dex)
             Ok(files.iter().filter(|f| std::fs::metadata(f).map(|m| m.len() == 10).unwrap_or(false)).map(|f| (f.clone(), "Andr.Bad".to_string())).collect())
+        }
+    }
+
+    struct DupDev;
+    impl Shell for DupDev {
+        fn shell(&self, c: &str, _: u64) -> String {
+            if c.starts_with("head -c 2") {
+                return "PK".into();
+            }
+            let crc = |same: bool| if same { "0000000a" } else { "0000000b" };
+            let body = |same: bool| {
+                format!(
+                    " Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n\
+ 20  Stored 20 0% 2009-01-01 00:00 {}  lib/a/libc.so\n 10  Stored 10 0% 2009-01-01 00:00 0000000c  classes.dex\n\
+--------          -------  ---                            -------\n 30 30 0% 2 files\n",
+                    crc(same)
+                )
+            };
+            if c.contains("-v") {
+                return if c.contains("one.apk") { body(true) } else if c.contains("two.apk") { body(true) } else { body(false) };
+            }
+            String::new()
+        }
+    }
+    struct NoVerbose;
+    impl Shell for NoVerbose {
+        fn shell(&self, c: &str, t: u64) -> String {
+            if c.contains(" -v ") {
+                return "unzip: unknown option\n".into();
+            }
+            if c.starts_with("head -c 2") {
+                return "PK".into();
+            }
+            let _ = t;
+            "---------  ---------- -----   ----\n 20  2009-01-01 00:00   lib/a/libc.so\n 10  2009-01-01 00:00   classes.dex\n---------                     -------\n 30                     2 files\n".into()
+        }
+    }
+    struct SizeOrder(RefCell<Vec<Vec<u64>>>);
+    impl batch::BatchScanner for SizeOrder {
+        fn scan(&self, files: &[PathBuf], _: u64, _: u64, _: &Path, _: &AtomicBool) -> Result<Vec<(PathBuf, String)>> {
+            self.0.borrow_mut().push(files.iter().map(|f| std::fs::metadata(f).unwrap().len()).collect());
+            Ok(vec![])
+        }
+    }
+
+    fn run_dup(dev: &dyn Shell) -> (ZipStats, Vec<Vec<u64>>) {
+        let base = std::env::temp_dir().join(format!("sp-zip-dup-{}-{:p}", std::process::id(), dev));
+        std::fs::create_dir_all(&base).unwrap();
+        let zips = [("/s/one.apk".to_string(), "o".to_string()), ("/s/two.apk".to_string(), "o".to_string())];
+        let refs: Vec<&(String, String)> = zips.iter().collect();
+        let (mut est, mut rep, mut zs) = (Estimator::default(), Report::default(), ZipStats::default());
+        let mut inspected = Default::default();
+        let b = batch::Budget { data_cap: 15, single_max: 200, total: 400 };
+        let sc = SizeOrder(RefCell::new(vec![]));
+        let cancel = AtomicBool::new(false);
+        zip_pass(dev, &FakeFetch, &sc, &refs, &mut est, &mut rep, &mut zs, &mut inspected, &|_| Some(b), &base, &cancel, &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        (zs, sc.0.into_inner())
+    }
+
+    #[test]
+    fn zip_duplicates_are_skipped_and_code_goes_first() {
+        // 2 つの APK に同じ libc.so と classes.dex(CRC も大きさも同じ)→ 2 つ目は省く
+        let (zs, calls) = run_dup(&DupDev);
+        assert_eq!((zs.entries, zs.dup, zs.dup_bytes), (2, 2, 30));
+        // dex(10)が先、.so(20)が後
+        assert_eq!(calls, vec![vec![10], vec![20]]);
+        // CRC が取れない(-v が使えない)端末では、全部調べる
+        let (zs, calls) = run_dup(&NoVerbose);
+        assert_eq!((zs.entries, zs.dup), (4, 0));
+        assert_eq!(calls.concat().iter().position(|s| *s == 20).unwrap() > 1, true);
+    }
+
+    #[test]
+    fn zip_runs_in_deep_or_with_flag_only() {
+        for (m, flag, want) in [
+            (Mode::Deep, false, true),
+            (Mode::Default, false, false),
+            (Mode::Default, true, true),
+            (Mode::App, false, false),
+            (Mode::App, true, true),
+            (Mode::User, false, false),
+            (Mode::Quick, true, false),
+        ] {
+            assert_eq!(zip_enabled(m, flag), want, "{m:?} {flag}");
         }
     }
 

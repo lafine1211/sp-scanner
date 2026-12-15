@@ -1,6 +1,6 @@
 //! sp-scanner の CLI。画面のない機械(Raspberry Pi Zero など)で使う。
 //!
-//!   sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
+//!   sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--zip] [--json] [--lang ja|en]
 //!   sp-scanner build-db     ClamAV の定義から Android 向けと ELF 向けの定義を作る(追加の定義も取り込む)
 //!   sp-scanner status       USB でつないだ Android の状態
 //!   sp-scanner packages     入っているアプリ(アプリ検査で選ぶ名前)
@@ -19,7 +19,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 }
 
 const USAGE: &str = "usage:
-  sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--json] [--lang ja|en]
+  sp-scanner scan [--mode quick|user|app|default|deep] [--package NAME ...] [--zip] [--json] [--lang ja|en]
   sp-scanner build-db
   sp-scanner status
   sp-scanner packages";
@@ -223,6 +223,7 @@ fn run_scan(args: &[String], lang: Lang) -> i32 {
     let mut mode = Mode::Default;
     let mut packages = Vec::new();
     let mut json = false;
+    let mut zip = false;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -238,6 +239,8 @@ fn run_scan(args: &[String], lang: Lang) -> i32 {
                 it.next();
             }
             "--json" => json = true,
+            // 大きな APK/jar の中のコードも 1 つずつ取り出して調べる(deep は常に調べる。時間が大きく延びる)
+            "--zip" => zip = true,
             _ => {
                 eprintln!("{USAGE}");
                 return 64;
@@ -286,7 +289,7 @@ fn run_scan(args: &[String], lang: Lang) -> i32 {
             }
         }
     };
-    match scan::scan(mode, &packages, &CANCEL, &mut emit) {
+    match scan::scan(mode, &packages, zip, &CANCEL, &mut emit) {
         Ok(rep) => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());

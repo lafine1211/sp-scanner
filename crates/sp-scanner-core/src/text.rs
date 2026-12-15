@@ -74,6 +74,10 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
             "ZIP の中の入れ物(assets などの .dex/.so/.jar/.apk)は取り出していません(入れ子は調べません)",
             "Containers inside ZIP files (.dex/.so/.jar/.apk under assets etc.) were not extracted (nested files are not scanned)",
         ),
+        "zip_dup" => (
+            "ZIP の中で、ほかの APK と同じ内容(CRC-32 と大きさが同じ)のエントリは、1 回だけ調べて、残りは省きました。数は省いたエントリ、容量です",
+            "Entries identical to ones already scanned in other ZIP files (same CRC-32 and size) were skipped. Counts: entries skipped, size",
+        ),
         "zip_list_failed" => (
             "中の一覧を読めなかった ZIP があります(ファイル全体のハッシュだけで照らしました)",
             "Some ZIP files could not be listed (checked by whole-file hash only)",

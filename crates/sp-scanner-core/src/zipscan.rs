@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub struct ZipEntry {
     pub name: String,
     pub size: u64,
+    /// CRC-32(`unzip -v` の一覧にだけある。取れなければ None で、重複の判定には使わない)
+    pub crc: Option<u32>,
 }
 
 /// 一覧の解析結果。
@@ -53,11 +55,41 @@ pub fn parse_list(out: &str) -> (Listing, usize) {
         }
         let Some((size, rest)) = t.split_once(char::is_whitespace) else { continue };
         let Ok(size) = size.parse::<u64>() else { continue };
-        let rest = rest.trim_start();
+        let mut rest = rest.trim_start();
+        // `unzip -v` の行は、日付の前に「方式 圧縮後の大きさ 率」がある。時刻のあとに CRC-32 が続く
+        let mut verbose = false;
+        if !rest.split_whitespace().next().map_or(false, is_date) {
+            let mut it = rest;
+            let mut ok = true;
+            for _ in 0..3 {
+                match it.split_once(char::is_whitespace) {
+                    Some((_, r)) => it = r.trim_start(),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            rest = it;
+            verbose = true;
+        }
         let Some((date, rest)) = rest.split_once(char::is_whitespace) else { continue };
-        let Some((time, name)) = rest.trim_start().split_once(char::is_whitespace) else { continue };
+        let Some((time, rest)) = rest.trim_start().split_once(char::is_whitespace) else { continue };
         if !is_date(date) || !is_time(time) {
             continue;
+        }
+        let mut name = rest.trim_start();
+        let mut crc = None;
+        if verbose {
+            let Some((c, n)) = name.split_once(char::is_whitespace) else { continue };
+            if c.len() != 8 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            crc = u32::from_str_radix(c, 16).ok();
+            name = n;
         }
         let name = name.trim_start_matches([' ', '\t']);
         if name.is_empty() {
@@ -65,16 +97,14 @@ pub fn parse_list(out: &str) -> (Listing, usize) {
         }
         rows += 1;
         if !name.ends_with('/') {
-            l.entries.push(ZipEntry { name: name.to_string(), size });
+            l.entries.push(ZipEntry { name: name.to_string(), size, crc });
         }
     }
     // 末尾の合計の行:「 50611400                     8417 files」
     if let Some(last) = out.lines().rev().find(|x| !x.trim().is_empty()) {
-        let mut it = last.split_whitespace();
-        if let (Some(_), Some(n), Some(w), None) = (it.next(), it.next(), it.next(), it.next()) {
-            if matches!(w, "file" | "files") {
-                l.declared = n.parse().ok();
-            }
+        let v: Vec<&str> = last.split_whitespace().collect();
+        if v.len() >= 3 && matches!(v[v.len() - 1], "file" | "files") {
+            l.declared = v[v.len() - 2].parse().ok();
         }
     }
     (l, rows)
@@ -167,11 +197,31 @@ pub fn is_zip_on_device(sh: &dyn Shell, path: &str) -> bool {
     sh.shell(&format!("head -c 2 {} 2>/dev/null", quote(path)), 20).starts_with("PK")
 }
 
-/// 端末の ZIP の一覧を取る。取れない、または欠けていれば None。
+/// 端末の ZIP の一覧を取る。まず `unzip -v`(CRC-32 つき)、使えなければ `unzip -l`(CRC なし)。
+/// 取れない、または欠けていれば None。
 pub fn list_on_device(sh: &dyn Shell, path: &str) -> Option<Listing> {
-    let out = sh.shell(&format!("unzip -l {} 2>&1", quote(path)), 180);
-    let (l, rows) = parse_list(&out);
-    (rows > 0 && l.complete(rows)).then_some(l)
+    for flag in ["-v", "-l"] {
+        let out = sh.shell(&format!("unzip {flag} {} 2>&1", quote(path)), 180);
+        let (l, rows) = parse_list(&out);
+        if rows > 0 && l.complete(rows) {
+            return Some(l);
+        }
+    }
+    None
+}
+
+/// 同じ(CRC-32, 大きさ)のエントリを、2 つ目から省くための記録。CRC-32 がないエントリは、省かない。
+#[derive(Debug, Default)]
+pub struct Seen(std::collections::HashSet<(u32, u64)>);
+
+impl Seen {
+    /// 初めて見る(調べる)なら true。重複なら false。
+    pub fn first(&mut self, e: &ZipEntry) -> bool {
+        match e.crc {
+            Some(c) => self.0.insert((c, e.size)),
+            None => true,
+        }
+    }
 }
 
 /// 取り出し口の `remote` は「ZIP の場所 + 区切り + エントリの名前」。
@@ -245,6 +295,35 @@ mod tests {
     }
 
     #[test]
+    fn verbose_listing_gives_crc() {
+        let v = "Archive:  a.apk\n Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n\
+              \x20    620  Stored      620   0% 2009-01-01 00:00 63dd40cf  res/a b.png\n\
+              \x20      0  Stored        0   0% 2009-01-01 00:00 00000000  res/\n\
+              \x20   924  Defl:N      451  51% 2009-01-01 00:00 6c984763  classes.dex\n\
+              --------          -------  ---                            -------\n\
+              \x201544         1071  30%                            3 files\n";
+        let (l, rows) = parse_list(v);
+        assert_eq!((rows, l.declared), (3, Some(3)));
+        assert_eq!(l.entries[0], ZipEntry { name: "res/a b.png".into(), size: 620, crc: Some(0x63dd40cf) });
+        assert_eq!(l.entries[1].crc, Some(0x6c984763));
+        // -l の一覧は CRC がない
+        assert_eq!(parse_list(SAMPLE).0.entries[0].crc, None);
+    }
+
+    #[test]
+    fn duplicates_need_same_crc_and_size_and_crc_present() {
+        let e = |n: &str, size, crc| ZipEntry { name: n.into(), size, crc };
+        let mut s = Seen::default();
+        assert!(s.first(&e("a/libc.so", 10, Some(1))));
+        assert!(!s.first(&e("b/libc.so", 10, Some(1)))); // 重複
+        assert!(s.first(&e("c/libc.so", 11, Some(1)))); // CRC が同じでも、大きさが違う
+        assert!(s.first(&e("d/libc.so", 10, Some(2))));
+        // CRC がなければ、全部調べる
+        assert!(s.first(&e("x", 5, None)));
+        assert!(s.first(&e("x", 5, None)));
+    }
+
+    #[test]
     fn short_listing_is_incomplete() {
         let cut = SAMPLE.replace("4 files", "9 files");
         let (l, rows) = parse_list(&cut);
@@ -269,7 +348,7 @@ mod tests {
 
     #[test]
     fn plan_skips_empty_and_unextractable() {
-        let e = |n: &str, s| ZipEntry { name: n.into(), size: s };
+        let e = |n: &str, s| ZipEntry { name: n.into(), size: s, crc: None };
         let p = plan(&[e("classes.dex", 10), e("classes2.dex", 0), e("lib/a/l[1].so", 5), e("assets/z.jar", 7), e("a.txt", 1), e("lib/a/b.so", 3)]);
         assert_eq!(p.scan.iter().map(|x| (x.0.name.as_str(), x.1)).collect::<Vec<_>>(), [("classes.dex", false), ("lib/a/b.so", true)]);
         assert_eq!((p.unextractable, p.nested), (1, 1));
