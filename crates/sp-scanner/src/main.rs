@@ -103,6 +103,11 @@ fn print_report(rep: &Report, lang: Lang) {
         );
     }
     for f in rep.sorted_findings() {
+        if sp_scanner_core::advice::is_advice(f.code) {
+            println!("[{}] {}", text::level(f.level, lang), text::finding(f.code, lang));
+            print!("{}", text::advice_body(f, lang));
+            continue;
+        }
         println!("[{}] {}: {} {}", text::level(f.level, lang), text::finding(f.code, lang), f.subject, f.detail);
     }
     if rep.scanned_files == 0 {
@@ -113,7 +118,7 @@ fn print_report(rep: &Report, lang: Lang) {
     } else if !rep.findings.iter().any(|f| f.code == "malware") {
         println!(
             "{}",
-            if ja { "ClamAV の定義に当たったファイルはありません(安全の証明ではありません)。" } else { "No file matched a ClamAV signature (this is not proof of safety)." }
+            if ja { "既知のマルウェアは見つかりませんでした。定義にない新種は見つけられません。" } else { "No known malware was found. New malware not in the definitions cannot be detected." }
         );
     }
 }

@@ -17,6 +17,9 @@ pub struct Finding {
     pub code: &'static str,
     pub subject: String,
     pub detail: String,
+    /// 当たり(`malware`)の確かさ。`high` はファイル全体のハッシュの一致、`medium` はバイト列や論理署名の一致
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -37,18 +40,23 @@ pub struct Report {
 
 impl Report {
     pub fn add(&mut self, level: Level, code: &'static str, subject: impl Into<String>, detail: impl Into<String>) {
-        self.findings.push(Finding { level, code, subject: subject.into(), detail: detail.into() });
+        self.findings.push(Finding { level, code, subject: subject.into(), detail: detail.into(), confidence: None });
+    }
+
+    pub fn add_malware(&mut self, owner: &str, sig: &str, remote: &str, confidence: &'static str) {
+        self.findings.push(Finding { level: Level::Danger, code: "malware", subject: owner.into(), detail: format!("{sig} {remote}"), confidence: Some(confidence) });
     }
 
     pub fn count(&self, level: Level) -> usize {
-        self.findings.iter().filter(|f| f.level == level).count()
+        self.findings.iter().filter(|f| f.level == level && !crate::advice::is_advice(f.code)).count()
     }
 
     /// 危険、注意、確認の順に並べる。同じ段のなかは、重要なもの(/data/app/ にあるシステムのアプリ、
     /// 署名も名前も見慣れないもの)を先に、まとめた行を後ろに。それ以外は見つけた順。
+    /// 対処の案内は、危険の段の最後に置く。
     pub fn sorted_findings(&self) -> Vec<&Finding> {
         let mut v: Vec<&Finding> = self.findings.iter().collect();
-        v.sort_by_key(|f| (f.level, rank(f.code)));
+        v.sort_by_key(|f| if crate::advice::is_advice(f.code) { (Level::Danger, u8::MAX) } else { (f.level, rank(f.code)) });
         v
     }
 }
