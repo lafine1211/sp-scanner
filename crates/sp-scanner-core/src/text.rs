@@ -51,8 +51,8 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
         "app_info" => ("アプリの情報", "App info"),
         "app_permission" => ("注意の要る権限", "Sensitive permission"),
         "large_hash_only" => (
-            "大きいファイルは、ファイル全体のハッシュの定義だけで照らしました(中身の定義は使っていません)",
-            "Large files were checked against whole-file hash signatures only",
+            "メモリや一時の置き場所に入らない大きなファイルは、ファイル全体のハッシュの定義だけで照らしました(中身の定義は使っていません)",
+            "Files too large for the available memory/temp space were checked against whole-file hash signatures only",
         ),
         "hash_fallback" => (
             "メモリが足りないか ClamAV が失敗したため、ハッシュの定義だけで照らしたファイルがあります",

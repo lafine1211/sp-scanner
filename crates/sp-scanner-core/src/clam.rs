@@ -93,6 +93,25 @@ pub fn plan_db(db: &Path, native: bool, size: u64, available: Option<u64>) -> Op
     stream_fits(size, available, clam_footprint(false, ext_bytes)).then_some(DbPlan { dirs: base, elf: false })
 }
 
+/// バッチで調べるときに読ませる定義の組の候補(望ましい順)と、それぞれで ClamAV が使うメモリの見積もり。
+/// ネイティブのファイルには ELF 向けの定義も足した組を先に。
+pub fn db_choices(db: &Path, native: bool) -> Vec<(DbPlan, u64)> {
+    let ext = db.join("ext");
+    let ext_bytes = dir_bytes(&ext);
+    let mut base = vec![db.to_path_buf()];
+    if ext_bytes > 0 {
+        base.push(ext);
+    }
+    let mut v = Vec::new();
+    if native && dir_bytes(&db.join("elf")) > 0 {
+        let mut dirs = base.clone();
+        dirs.push(db.join("elf"));
+        v.push((DbPlan { dirs, elf: true }, clam_footprint(true, ext_bytes)));
+    }
+    v.push((DbPlan { dirs: base, elf: false }, clam_footprint(false, ext_bytes)));
+    v
+}
+
 fn dir_bytes(d: &Path) -> u64 {
     fs::read_dir(d)
         .map(|rd| rd.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())

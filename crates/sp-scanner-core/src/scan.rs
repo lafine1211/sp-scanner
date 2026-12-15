@@ -1,21 +1,20 @@
 //! 調べ方を選んで調べる。進み具合と推定の残り時間を知らせ、取り消しを受け付ける。
 //!
-//! microSD には書かない。小さなファイルは `adb exec-out cat` で ClamAV に直接流し、大きなファイルは
-//! 端末の上で MD5 と SHA-256 を計算して(端末に sha256sum がなければ、流してホストで計算して)、
-//! ファイル全体のハッシュの定義と照らす。
+//! 端末には何も書かない。ファイルは `adb exec-out cat` でホストの一時の置き場所(既定はメモリの上の
+//! `/tmp`。microSD には書かない)に少しずつ取り出し、バッチごとに `clamscan` を 1 回だけ動かして、
+//! すべての定義(バイト列の定義も)で調べる(`batch`)。置き場所に入らない大きなファイルと、取り出せない
+//! ファイル、ClamAV が失敗したファイルだけ、端末の上で MD5 と SHA-256 を計算して(端末に sha256sum が
+//! なければ、流してホストで計算して)、ファイル全体のハッシュの定義と照らす。
 
 use crate::adb::{pick_device, Shell};
+use crate::batch;
 use crate::checks;
 use crate::clam;
 use crate::device::{self, Package};
 use crate::report::{Level, Report};
 use crate::{CheckError, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
-/// これより大きなファイルは ClamAV に流さず、ハッシュだけで照らす。ClamAV は流れてきた中身を
-/// メモリの上の /tmp に置いて展開するので、本体のメモリ(352 MB)に収まる大きさにする。
-pub const STREAM_MAX: u64 = 32 * 1024 * 1024;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -69,7 +68,7 @@ pub struct Progress {
     pub total_bytes: u64,
 }
 
-/// ハッシュで照らす速さと、ClamAV に流す速さを別々に測り、残りの量から残り時間を出す。
+/// ハッシュで照らす速さと、バッチで ClamAV に調べさせる速さを別々に測り、残りの量から残り時間を出す。
 #[derive(Debug, Default)]
 pub struct Estimator {
     pub total_files: u64,
@@ -215,94 +214,129 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     let sizes = device::remote_sizes(&adb, &all_paths);
     let unreadable = report_unreadable(&targets, &sizes, &mut rep);
     rep.skipped_files = unreadable;
-    let (large, small): (Vec<_>, Vec<_>) =
-        targets.iter().filter(|t| sizes.contains_key(&t.0)).partition(|t| sizes[&t.0] > STREAM_MAX);
+    // 読めるファイルを、ネイティブ(ELF 向けの定義も使う)とそれ以外に分ける
+    let readable: Vec<&(String, String)> = targets.iter().filter(|t| sizes.contains_key(&t.0)).collect();
     let mut est = Estimator {
-        total_files: (large.len() + small.len()) as u64,
-        hash_total: large.iter().map(|t| sizes[&t.0]).sum(),
-        stream_total: small.iter().map(|t| sizes[&t.0]).sum(),
+        total_files: readable.len() as u64,
+        stream_total: readable.iter().map(|t| sizes[&t.0]).sum(),
         ..Default::default()
     };
     emit(Event::Progress(est.progress()));
     let hashdb = clam::HashDb::load(&db);
     let want = device::Want { md5: hashdb.has_md5(), sha256: hashdb.has_sha256(), device_sha256sum: hashdb.has_sha256() && device::has_sha256sum(&adb) };
+    let (base, tmp_is_ram) = batch::temp_base();
+    batch::clean_stale(&base);
+    let fetcher = batch::AdbFetcher { serial: adb.serial.clone() };
+    let scanner = batch::ClamScanner { dbs: Default::default() };
 
-    // 小さなファイル 1 つを ClamAV に流して調べる(すべての定義を使う)。メモリが足りないときと、
-    // ClamAV が失敗したときは、そのファイルだけハッシュで照らす(調べ全体は止めない)
-    let mut hash_fallback = 0u64;
-    let mut elf_degraded = 0u64;
-    let stream_one = |remote: &String, owner: &String, est: &mut Estimator, rep: &mut Report,
-                      emit: &mut dyn FnMut(Event), fallback: &mut u64, degraded: &mut u64| {
-        let size = sizes[remote];
-        let t = Instant::now();
-        // ネイティブのファイルには ELF 向けの定義も読ませる。メモリが足りなければ Android 向けだけに戻す
-        let native = device::file_kind(remote) == device::FileKind::Native;
-        let plan = clam::plan_db(&db, native, size, clam::mem_available());
-        if native && matches!(&plan, Some(p) if !p.elf) && db.join("elf").is_dir() {
-            *degraded += 1;
-        }
-        let streamed = plan.and_then(|p| clam::scan_stream(&p.dirs, &adb.serial, remote, Duration::from_secs(600)).ok());
-        let hits = match streamed {
-            Some(h) => h,
-            None => {
-                *fallback += 1;
-                let sums = device::remote_hashes(&adb, std::slice::from_ref(remote), want);
-                sums.get(remote).and_then(|h| hashdb.lookup_any(h, size)).map(|s| vec![s.to_string()]).unwrap_or_default()
+    // ハッシュだけで照らす:端末の上で MD5(と SHA-256)を計算し、ファイル全体のハッシュの定義と照らす
+    let hash_check = |files: &[&(String, String)], est: &mut Estimator, rep: &mut Report, emit: &mut dyn FnMut(Event)| {
+        for part in files.chunks(4) {
+            let t = Instant::now();
+            let paths: Vec<String> = part.iter().map(|t| t.0.clone()).collect();
+            let sums = device::remote_hashes(&adb, &paths, want);
+            est.hash_secs += t.elapsed().as_secs_f64();
+            for (remote, owner) in part.iter().map(|t| (&t.0, &t.1)) {
+                let size = sizes[remote];
+                est.hashed += size;
+                est.done_files += 1;
+                rep.scanned_files += 1;
+                rep.scanned_bytes += size;
+                if let Some(sig) = sums.get(remote).and_then(|h| hashdb.lookup_any(h, size)) {
+                    rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
+                    emit(Event::Found { package: owner.clone(), signature: sig.to_string(), path: remote.clone() });
+                }
             }
-        };
-        est.stream_secs += t.elapsed().as_secs_f64();
-        est.streamed += size;
-        est.done_files += 1;
-        rep.scanned_files += 1;
-        rep.scanned_bytes += size;
-        for sig in hits {
-            rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
-            emit(Event::Found { package: owner.clone(), signature: sig, path: remote.clone() });
-        }
-    };
-
-    // 残り時間を早く出すため、小さなファイルを先に 3 つ流して、ClamAV の速さを測る
-    let first = small.len().min(3);
-    for (remote, owner) in &small[..first] {
-        check_cancel()?;
-        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback, &mut elf_degraded);
-        emit(Event::Progress(est.progress()));
-    }
-
-    // 大きなファイル:端末の上で MD5 を計算し、ファイル全体のハッシュの定義と照らす
-    for part in large.chunks(4) {
-        check_cancel()?;
-        let t = Instant::now();
-        let paths: Vec<String> = part.iter().map(|t| t.0.clone()).collect();
-        let sums = device::remote_hashes(&adb, &paths, want);
-        est.hash_secs += t.elapsed().as_secs_f64();
-        for (remote, owner) in part {
-            let size = sizes[remote];
-            est.hashed += size;
-            est.done_files += 1;
-            rep.scanned_files += 1;
-            rep.scanned_bytes += size;
-            if let Some(sig) = sums.get(remote).and_then(|h| hashdb.lookup_any(h, size)) {
-                rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
-                emit(Event::Found { package: owner.clone(), signature: sig.to_string(), path: remote.clone() });
-            }
-        }
-        emit(Event::Progress(est.progress()));
-    }
-    if !large.is_empty() {
-        let mb: u64 = large.iter().map(|t| sizes[&t.0]).sum::<u64>() / 1_048_576;
-        rep.add(Level::Info, "large_hash_only", large.len().to_string(), format!("{mb} MB"));
-    }
-
-    // 残りの小さなファイル
-    let mut last_emit = Instant::now();
-    for (remote, owner) in &small[first..] {
-        check_cancel()?;
-        stream_one(remote, owner, &mut est, &mut rep, emit, &mut hash_fallback, &mut elf_degraded);
-        if last_emit.elapsed().as_millis() >= 500 {
-            last_emit = Instant::now();
             emit(Event::Progress(est.progress()));
         }
+    };
+    // バッチで使える持ち分と定義の組を、いまのメモリで決める。ELF 向けの定義を足した組が入らなければ、
+    // Android 向けだけに戻す。
+    let probe = |native: bool| -> Option<(batch::Budget, clam::DbPlan)> {
+        let avail = clam::mem_available();
+        let free = batch::free_bytes(&base);
+        clam::db_choices(&db, native)
+            .into_iter()
+            .find_map(|(plan, clam_bytes)| batch::budget(avail, free, clam_bytes, tmp_is_ram).map(|b| (b, plan)))
+    };
+
+    let mut hash_fallback = 0u64;
+    let mut elf_degraded = 0u64;
+    let mut large_hash: Vec<&(String, String)> = Vec::new();
+    for native in [false, true] {
+        let group: Vec<&(String, String)> =
+            readable.iter().copied().filter(|t| (device::file_kind(&t.0) == device::FileKind::Native) == native).collect();
+        if group.is_empty() {
+            continue;
+        }
+        // 置き場所に入らない大きなファイルと、メモリが足りないときのファイルは、ハッシュだけで照らす
+        let first = probe(native);
+        let to_hash = first.is_none();
+        let (fit, over): (Vec<_>, Vec<_>) = match first {
+            Some((b, _)) => group.iter().partition(|t| sizes[&t.0] <= b.single_max),
+            None => (vec![], group.iter().collect()),
+        };
+        let over: Vec<&(String, String)> = over.into_iter().copied().collect();
+        for t in &over {
+            let sz = sizes[&t.0];
+            est.stream_total -= sz;
+            est.hash_total += sz;
+        }
+        if to_hash {
+            hash_fallback += over.len() as u64;
+        } else {
+            large_hash.extend(over.iter().copied());
+        }
+        hash_check(&over, &mut est, &mut rep, emit);
+        let items: Vec<batch::Item> = fit.iter().map(|t| batch::Item { remote: t.0.clone(), size: sizes[&t.0] }).collect();
+        let fit: Vec<&(String, String)> = fit.into_iter().copied().collect();
+        let budget_for = || {
+            let (b, plan) = probe(native)?;
+            *scanner.dbs.borrow_mut() = plan.dirs;
+            Some(b)
+        };
+        let mut on_batch = |r: batch::BatchResult| {
+            est.stream_secs += r.secs;
+            for (i, sigs) in &r.scanned {
+                let (remote, owner) = (&fit[*i].0, &fit[*i].1);
+                let size = sizes[remote];
+                est.streamed += size;
+                est.done_files += 1;
+                rep.scanned_files += 1;
+                rep.scanned_bytes += size;
+                if native && db.join("elf").is_dir() && scanner.dbs.borrow().iter().all(|d| d != &db.join("elf")) {
+                    elf_degraded += 1;
+                }
+                for sig in sigs {
+                    rep.add(Level::Danger, "malware", owner, format!("{sig} {remote}"));
+                    emit(Event::Found { package: owner.clone(), signature: sig.clone(), path: remote.clone() });
+                }
+            }
+            // 取り出せない、または ClamAV が失敗したファイルは、ハッシュだけで照らす(調べ全体は止めない)
+            let failed: Vec<&(String, String)> = r.failed.iter().map(|i| fit[*i]).collect();
+            for t in &failed {
+                let sz = sizes[&t.0];
+                est.stream_total -= sz;
+                est.hash_total += sz;
+            }
+            hash_fallback += failed.len() as u64;
+            hash_check(&failed, &mut est, &mut rep, emit);
+            emit(Event::Progress(est.progress()));
+        };
+        let leftover = batch::run_batches(&items, &fetcher, &scanner, &base, &budget_for, cancel, &mut on_batch)?;
+        // 途中でメモリが減って入らなくなったファイル
+        let late: Vec<&(String, String)> = leftover.iter().map(|i| fit[*i]).collect();
+        for t in &late {
+            let sz = sizes[&t.0];
+            est.stream_total -= sz;
+            est.hash_total += sz;
+        }
+        large_hash.extend(late.iter().copied());
+        hash_check(&late, &mut est, &mut rep, emit);
+    }
+    if !large_hash.is_empty() {
+        let mb: u64 = large_hash.iter().map(|t| sizes[&t.0]).sum::<u64>() / 1_048_576;
+        rep.add(Level::Info, "large_hash_only", large_hash.len().to_string(), format!("{mb} MB"));
     }
     if hash_fallback > 0 {
         rep.add(Level::Info, "hash_fallback", hash_fallback.to_string(), "");

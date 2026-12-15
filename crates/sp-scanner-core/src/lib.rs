@@ -10,6 +10,7 @@
 //! CLI(`sp-scanner`)と画面のアプリ(`sp-scanner-ui`)は、どちらもこのライブラリを使う。
 
 pub mod adb;
+pub mod batch;
 pub mod checks;
 pub mod clam;
 pub mod device;
