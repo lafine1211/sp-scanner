@@ -180,12 +180,12 @@ pub fn advice_short(code: &str, confidence: Option<&str>, lang: Lang) -> &'stati
     let high = confidence == Some("high");
     let (ja, en) = match (code, high) {
         ("advice_user_app", true) => ("既知のマルウェアと同じです。アプリを消してください", "Known malware. Remove the app"),
-        ("advice_user_app", false) => ("似た部分があります。入れた元を確かめて、消してください", "Similar to malware. Check the source, then remove"),
+        ("advice_user_app", false) => ("マルウェアの特徴と一致しました。入れた元を確かめて、消してください", "Matches malware code. Check the source, then remove"),
         ("advice_system_app", true) => ("既知のマルウェアと同じです。利用者から外してください", "Known malware. Remove it for your user"),
-        ("advice_system_app", false) => ("似た部分があります。入れた元を確かめて、外してください", "Similar to malware. Check the source, then remove"),
+        ("advice_system_app", false) => ("マルウェアの特徴と一致しました。入れた元を確かめて、外してください", "Matches malware code. Check the source, then remove"),
         ("advice_framework", true) => ("既知のマルウェアと同じです。ファームウェアを書き直してください", "Known malware. Reflash the firmware"),
-        ("advice_framework", false) => ("似た部分があります。ファームウェアを書き直してください", "Similar to malware. Reflash the firmware"),
-        ("advice_unknown_place", _) => ("場所が不明です。名前を確かめて、アプリなら消してください", "Unknown place. Check the name; remove if an app"),
+        ("advice_framework", false) => ("マルウェアの特徴と一致しました。ファームウェアを書き直してください", "Matches malware code. Reflash the firmware"),
+        ("advice_unknown_place", _) => ("場所が不明です。持ち主に覚えがなければ消してください", "Unknown place. Remove the owner app if you do not recognize it"),
         _ => ("", ""),
     };
     if lang == Lang::Ja { ja } else { en }
@@ -214,9 +214,9 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
          else { "  - This scan changes nothing on the device. Do the steps below yourself." });
     line(match (high, ja) {
         (true, true) => "  ・既知のマルウェアと同じファイルです。取り除いてください。",
-        (false, true) => "  ・既知のマルウェアに似た部分があります。取り除いてください。",
+        (false, true) => "  ・既知のマルウェアに特徴的なコードの一部と一致しました(同じ系統の別の版かもしれません)。取り除いてください。",
         (true, false) => "  - The file is identical to known malware. Remove it.",
-        (false, false) => "  - Part of it resembles known malware. Remove it.",
+        (false, false) => "  - A part of the file matches code characteristic of known malware (it may be another version of the same family). Remove it.",
     });
     // 似ているだけのときは、取り除いて困るものでないかを、入れた元で確かめる
     let source = |line: &mut dyn FnMut(&str)| {
@@ -281,8 +281,10 @@ pub fn advice_body(f: &crate::Finding, lang: Lang) -> String {
             }
         }
         _ => {
-            line(if ja { "  ・場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールしてください。" }
-                 else { "  - The kind of location could not be determined. Check the package name and, if it is a user app, uninstall it." });
+            line(if ja { "  ・場所の種類を判定できませんでした。当たったファイルの場所は、上の [危険] の行にあります。" }
+                 else { "  - The kind of location could not be determined. The location of the matching file is on the [Danger] line above." });
+            line(if ja { "  ・持ち主のアプリを入れた覚えがなければ、アンインストールしてください。覚えがあるなら、開発元と配布元を確かめてください。" }
+                 else { "  - If you do not remember installing the owner app, uninstall it. If you do, check its developer and where it came from." });
             for n in names(&f.subject) {
                 if is_shell_safe(n) { line(&format!("      adb shell pm uninstall {n}")); } else { line(manual); }
             }
@@ -303,11 +305,11 @@ mod advice_tests {
     #[test]
     fn bodies_per_kind_and_confidence() {
         let u = advice_body(&f("advice_user_app", "com.a,com.b", "com.a\tcom.android.vending\ncom.b\t", "high"), Lang::Ja);
-        assert!(u.contains("既知のマルウェアと同じファイルです") && !u.contains("似た部分"));
+        assert!(u.contains("既知のマルウェアと同じファイルです") && !u.contains("一部と一致"));
         assert!(u.contains("adb shell pm uninstall com.a\n") && u.contains("pm uninstall com.b\n"));
         assert!(!u.contains("入れた元"));
         let m = advice_body(&f("advice_user_app", "com.a,com.b", "com.a\tcom.android.vending\ncom.b\t", "medium"), Lang::Ja);
-        assert!(m.contains("似た部分があります") && m.contains("入れた元を確かめてください"));
+        assert!(m.contains("一部と一致しました") && m.contains("入れた元を確かめてください"));
         assert!(m.contains("com.a: com.android.vending") && m.contains("com.b: 不明"));
         assert!(m.contains("pm uninstall com.a\n"));
         let s = advice_body(&f("advice_system_app", "com.s", "com.s\t", "high"), Lang::Ja);
@@ -319,7 +321,7 @@ mod advice_tests {
         assert!(fw.contains("ファクトリーリセット") && fw.contains("買い替え") && fw.contains("2 段階認証"));
         assert!(!fw.contains("入れた元"));
         let q = advice_body(&f("advice_unknown_place", "com.q", "com.q\t", "medium"), Lang::Ja);
-        assert!(q.contains("場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールしてください"));
+        assert!(q.contains("場所の種類を判定できませんでした") && q.contains("入れた覚えがなければ、アンインストールしてください"));
         // この検査が何もしないことと、手順が利用者への指示であること(「取り除きます」のように、検査が行うと読めない)
         for b in [&u, &m, &fw] {
             assert!(b.contains("何も消しません") && !b.contains("取り除きます"));
