@@ -133,12 +133,25 @@ fn main() {
     if let Some(v) = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)) {
         lang = Lang::from_code(v);
     }
+    // 使い方と版は、何も実行せずに表示して終わる(未知の引数で build-db などを実行してしまわないため)
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("sp-scanner {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     // Ctrl-C と SIGTERM は取り消しの合図にする(抜き出したファイルを消してから終える)
     unsafe {
         libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
     let code = match args.first().map(String::as_str) {
+        Some("build-db" | "status" | "packages") if !only_lang_args(&args) => {
+            eprintln!("{USAGE}");
+            64
+        }
         Some("build-db") => {
             let extra = sp_scanner_core::extra_db_dir();
             match clam::build_db(&sp_scanner_core::db_dir(), extra.as_deref()) {
@@ -193,6 +206,17 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// 先頭の動詞のあとに、`--lang 値` のほかの引数がないか(build-db・status・packages は、ほかの引数を取らない)
+fn only_lang_args(args: &[String]) -> bool {
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if a != "--lang" || it.next().is_none() {
+            return false;
+        }
+    }
+    true
 }
 
 fn run_scan(args: &[String], lang: Lang) -> i32 {
@@ -281,5 +305,23 @@ fn run_scan(args: &[String], lang: Lang) -> i32 {
             }
             fail(&e, lang)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_lang_args;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn verbs_without_arguments_take_only_lang() {
+        assert!(only_lang_args(&v(&["build-db"])));
+        assert!(only_lang_args(&v(&["build-db", "--lang", "ja"])));
+        assert!(!only_lang_args(&v(&["build-db", "--bogus"])));
+        assert!(!only_lang_args(&v(&["status", "--lang"])));
+        assert!(!only_lang_args(&v(&["packages", "x"])));
     }
 }
