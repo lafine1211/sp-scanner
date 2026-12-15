@@ -456,7 +456,7 @@ impl App {
             let mut emit = move |ev: Event| {
                 let _ = tx2.send(Msg::Scan(ev));
             };
-            let r = scan::scan(mode, &packages, &cancel, &mut emit);
+            let r = scan::scan(mode, &packages, false, &cancel, &mut emit);
             let _ = tx.send(Msg::Done(Box::new(r)));
         });
     }

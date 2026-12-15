@@ -11,6 +11,7 @@ use crate::batch;
 use crate::checks;
 use crate::clam;
 use crate::device::{self, Package};
+use crate::zipscan;
 use crate::report::{Level, Report};
 use crate::{CheckError, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,7 +131,16 @@ fn phase(emit: &mut dyn FnMut(Event), name: &'static str) {
 }
 
 /// つないでいる Android を調べる。`cancel` が立ったら、抜き出したファイルを消して `cancelled` を返す。
-pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<Report> {
+/// ZIP の中身を調べるか。`deep` は常に。ほかは `--zip` のときだけ(クイックはファイルを調べない)。
+pub fn zip_enabled(mode: Mode, zip_flag: bool) -> bool {
+    match mode {
+        Mode::Quick => false,
+        Mode::Deep => true,
+        _ => zip_flag,
+    }
+}
+
+pub fn scan(mode: Mode, packages: &[String], zip: bool, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<Report> {
     if mode == Mode::App && packages.is_empty() {
         return Err(CheckError::new("no_package", ""));
     }
@@ -340,9 +350,42 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         large_hash.extend(late.iter().copied());
         hash_check(&late, &mut est, &mut rep, emit);
     }
-    if !large_hash.is_empty() {
-        let mb: u64 = large_hash.iter().map(|t| sizes[&t.0]).sum::<u64>() / 1_048_576;
-        rep.add(Level::Info, "large_hash_only", large_hash.len().to_string(), format!("{mb} MB"));
+    // 大きな ZIP(APK、jar)は、ファイル全体のハッシュに加えて、中のコードのエントリを 1 つずつ取り出して調べる
+    let zip_on = zip_enabled(mode, zip);
+    let zip_cands: Vec<&(String, String)> =
+        large_hash.iter().copied().filter(|t| zip_on && zipscan::looks_like_zip(&t.0)).collect();
+    let mut zs = ZipStats::default();
+    let mut inspected: std::collections::BTreeSet<String> = Default::default();
+    if !zip_cands.is_empty() {
+        let zip_fetcher = zipscan::ZipFetcher { serial: adb.serial.clone() };
+        let zip_budget = |native: bool| {
+            let (b, plan) = probe(native)?;
+            *scanner.dbs.borrow_mut() = plan.dirs;
+            Some(b)
+        };
+        zip_pass(&adb, &zip_fetcher, &scanner, &zip_cands, &mut est, &mut rep, &mut zs, &mut inspected, &zip_budget, &base, cancel, emit)?;
+    }
+    let hash_only: Vec<&&(String, String)> = large_hash.iter().filter(|t| !inspected.contains(&t.0)).collect();
+    if !hash_only.is_empty() {
+        let mb: u64 = hash_only.iter().map(|t| sizes[&t.0]).sum::<u64>() / 1_048_576;
+        rep.add(Level::Info, "large_hash_only", hash_only.len().to_string(), format!("{mb} MB"));
+    }
+    if !inspected.is_empty() {
+        rep.add(Level::Info, "zip_inspected", inspected.len().to_string(), format!("{} / {} MB", zs.entries, zs.bytes / 1_048_576));
+    }
+    for (code, n) in [("zip_not_budget", zs.budget), ("zip_not_failed", zs.failed), ("zip_not_nested", zs.nested)] {
+        if n > 0 {
+            rep.add(Level::Info, code, n.to_string(), "");
+        }
+    }
+    if zs.dup > 0 {
+        rep.add(Level::Info, "zip_dup", zs.dup.to_string(), format!("{} MB", zs.dup_bytes / 1_048_576));
+    }
+    if zs.list_failed > 0 {
+        rep.add(Level::Info, "zip_list_failed", zs.list_failed.to_string(), "");
+    }
+    if !zip_cands.is_empty() {
+        rep.add(Level::Info, "zip_limit", "", "");
     }
     if hash_fallback > 0 {
         rep.add(Level::Info, "hash_fallback", hash_fallback.to_string(), "");
@@ -362,6 +405,114 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
     }));
     rep.seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
+}
+
+#[derive(Debug, Default)]
+struct ZipStats {
+    entries: u64,
+    bytes: u64,
+    budget: u64,
+    failed: u64,
+    nested: u64,
+    list_failed: u64,
+    dup: u64,
+    dup_bytes: u64,
+}
+
+/// 大きな ZIP の中のコードのエントリを、端末から 1 つずつ取り出して、バッチで調べる。
+/// 一覧が取れない、または PK で始まらない ZIP は、何もしない(ハッシュの照合は済んでいる)。
+/// 調べられたエントリのあった ZIP を `inspected` に入れる。
+#[allow(clippy::too_many_arguments)]
+fn zip_pass(
+    adb: &dyn Shell,
+    fetcher: &dyn batch::Fetcher,
+    scanner: &dyn batch::BatchScanner,
+    zips: &[&(String, String)],
+    est: &mut Estimator,
+    rep: &mut Report,
+    zs: &mut ZipStats,
+    inspected: &mut std::collections::BTreeSet<String>,
+    budget_for: &dyn Fn(bool) -> Option<batch::Budget>,
+    base: &std::path::Path,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Event),
+) -> Result<()> {
+    // (ZIP の番号, エントリ, ELF 向けの定義を使うか)
+    let mut items: Vec<(usize, zipscan::ZipEntry, bool)> = Vec::new();
+    let mut seen = zipscan::Seen::default();
+    for (zi, (path, _)) in zips.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CheckError::new("cancelled", ""));
+        }
+        if !zipscan::is_zip_on_device(adb, path) {
+            continue;
+        }
+        let Some(listing) = zipscan::list_on_device(adb, path) else {
+            zs.list_failed += 1;
+            continue;
+        };
+        let plan = zipscan::plan(&listing.entries);
+        zs.nested += plan.nested;
+        zs.failed += plan.unextractable;
+        for (e, native) in plan.scan {
+            if seen.first(&e) {
+                items.push((zi, e, native));
+            } else {
+                zs.dup += 1;
+                zs.dup_bytes += e.size;
+            }
+        }
+    }
+    est.stream_total += items.iter().map(|i| i.1.size).sum::<u64>();
+    emit(Event::Progress(est.progress()));
+    let mut per_zip: std::collections::BTreeMap<usize, u64> = Default::default();
+    for native in [false, true] {
+        let group: Vec<&(usize, zipscan::ZipEntry, bool)> = items.iter().filter(|i| i.2 == native).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let lost = |n: u64, bytes: u64, est: &mut Estimator| {
+            est.stream_total = est.stream_total.saturating_sub(bytes);
+            n
+        };
+        if budget_for(native).is_none() {
+            // メモリか置き場所が足りない:このグループは取り出さない
+            zs.budget += lost(group.len() as u64, group.iter().map(|g| g.1.size).sum(), est);
+            continue;
+        }
+        let batch_items: Vec<batch::Item> =
+            group.iter().map(|g| batch::Item { remote: zipscan::key(&zips[g.0].0, &g.1.name), size: g.1.size }).collect();
+        let budget_native = || budget_for(native);
+        let mut on_batch = |r: batch::BatchResult| {
+            est.stream_secs += r.secs;
+            for (i, sigs) in &r.scanned {
+                let (zi, e, _) = group[*i];
+                let (zpath, owner) = (&zips[*zi].0, &zips[*zi].1);
+                est.streamed += e.size;
+                zs.entries += 1;
+                zs.bytes += e.size;
+                *per_zip.entry(*zi).or_default() += 1;
+                for sig in sigs {
+                    let at = format!("{zpath}!{}", e.name);
+                    rep.add(Level::Danger, "malware", owner, format!("{sig} {at}"));
+                    emit(Event::Found { package: owner.clone(), signature: sig.clone(), path: at });
+                }
+            }
+            for i in &r.failed {
+                zs.failed += lost(1, group[*i].1.size, est);
+            }
+            emit(Event::Progress(est.progress()));
+        };
+        let leftover = batch::run_batches(&batch_items, fetcher, scanner, base, &budget_native, cancel, &mut on_batch)?;
+        for i in leftover {
+            zs.budget += lost(1, group[i].1.size, est);
+        }
+    }
+    for zi in per_zip.keys() {
+        inspected.insert(zips[*zi].0.clone());
+    }
+    emit(Event::Progress(est.progress()));
+    Ok(())
 }
 
 /// 読めなかった対象(root でない adb では、読めないファイルがある)を、種類ごとに数えて報告に足す。
@@ -415,6 +566,156 @@ pub fn packages_for_picker() -> Result<Vec<Package>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    struct FakeDev;
+    impl Shell for FakeDev {
+        fn shell(&self, c: &str, _: u64) -> String {
+            if c.starts_with("head -c 2") {
+                return "PK".into();
+            }
+            if c.contains("big.apk") {
+                return "---------  ---------- -----   ----\n 10  2009-01-01 00:00   classes.dex\n 20  2009-01-01 00:00   lib/my lib/x.so\n\
+ 20  2009-01-01 00:00   lib/arm64/libok.so\n 900  2009-01-01 00:00   lib/arm64/libhuge.so\n 5  2009-01-01 00:00   assets/in.apk\n\
+ 7  2009-01-01 00:00   AndroidManifest.xml\n---------                     -------\n 962                     6 files\n".into();
+            }
+            String::new()
+        }
+    }
+    struct FakeFetch;
+    impl batch::Fetcher for FakeFetch {
+        fn fetch(&self, remote: &str, dest: &Path, size: u64, _: &AtomicBool) -> bool {
+            if remote.ends_with("libok.so") {
+                return false;
+            }
+            std::fs::write(dest, vec![b'x'; size as usize]).unwrap();
+            true
+        }
+    }
+    struct FakeScan(RefCell<Vec<usize>>);
+    impl batch::BatchScanner for FakeScan {
+        fn scan(&self, files: &[PathBuf], _: u64, _: u64, _: &Path, _: &AtomicBool) -> Result<Vec<(PathBuf, String)>> {
+            self.0.borrow_mut().push(files.len());
+            // 大きさ 10 のファイルに当てる(classes.dex)
+            Ok(files.iter().filter(|f| std::fs::metadata(f).map(|m| m.len() == 10).unwrap_or(false)).map(|f| (f.clone(), "Andr.Bad".to_string())).collect())
+        }
+    }
+
+    struct DupDev;
+    impl Shell for DupDev {
+        fn shell(&self, c: &str, _: u64) -> String {
+            if c.starts_with("head -c 2") {
+                return "PK".into();
+            }
+            let crc = |same: bool| if same { "0000000a" } else { "0000000b" };
+            let body = |same: bool| {
+                format!(
+                    " Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n\
+ 20  Stored 20 0% 2009-01-01 00:00 {}  lib/a/libc.so\n 10  Stored 10 0% 2009-01-01 00:00 0000000c  classes.dex\n\
+--------          -------  ---                            -------\n 30 30 0% 2 files\n",
+                    crc(same)
+                )
+            };
+            if c.contains("-v") {
+                return if c.contains("one.apk") { body(true) } else if c.contains("two.apk") { body(true) } else { body(false) };
+            }
+            String::new()
+        }
+    }
+    struct NoVerbose;
+    impl Shell for NoVerbose {
+        fn shell(&self, c: &str, t: u64) -> String {
+            if c.contains(" -v ") {
+                return "unzip: unknown option\n".into();
+            }
+            if c.starts_with("head -c 2") {
+                return "PK".into();
+            }
+            let _ = t;
+            "---------  ---------- -----   ----\n 20  2009-01-01 00:00   lib/a/libc.so\n 10  2009-01-01 00:00   classes.dex\n---------                     -------\n 30                     2 files\n".into()
+        }
+    }
+    struct SizeOrder(RefCell<Vec<Vec<u64>>>);
+    impl batch::BatchScanner for SizeOrder {
+        fn scan(&self, files: &[PathBuf], _: u64, _: u64, _: &Path, _: &AtomicBool) -> Result<Vec<(PathBuf, String)>> {
+            self.0.borrow_mut().push(files.iter().map(|f| std::fs::metadata(f).unwrap().len()).collect());
+            Ok(vec![])
+        }
+    }
+
+    fn run_dup(dev: &dyn Shell) -> (ZipStats, Vec<Vec<u64>>) {
+        let base = std::env::temp_dir().join(format!("sp-zip-dup-{}-{:p}", std::process::id(), dev));
+        std::fs::create_dir_all(&base).unwrap();
+        let zips = [("/s/one.apk".to_string(), "o".to_string()), ("/s/two.apk".to_string(), "o".to_string())];
+        let refs: Vec<&(String, String)> = zips.iter().collect();
+        let (mut est, mut rep, mut zs) = (Estimator::default(), Report::default(), ZipStats::default());
+        let mut inspected = Default::default();
+        let b = batch::Budget { data_cap: 15, single_max: 200, total: 400 };
+        let sc = SizeOrder(RefCell::new(vec![]));
+        let cancel = AtomicBool::new(false);
+        zip_pass(dev, &FakeFetch, &sc, &refs, &mut est, &mut rep, &mut zs, &mut inspected, &|_| Some(b), &base, &cancel, &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        (zs, sc.0.into_inner())
+    }
+
+    #[test]
+    fn zip_duplicates_are_skipped_and_code_goes_first() {
+        // 2 つの APK に同じ libc.so と classes.dex(CRC も大きさも同じ)→ 2 つ目は省く
+        let (zs, calls) = run_dup(&DupDev);
+        assert_eq!((zs.entries, zs.dup, zs.dup_bytes), (2, 2, 30));
+        // dex(10)が先、.so(20)が後
+        assert_eq!(calls, vec![vec![10], vec![20]]);
+        // CRC が取れない(-v が使えない)端末では、全部調べる
+        let (zs, calls) = run_dup(&NoVerbose);
+        assert_eq!((zs.entries, zs.dup), (4, 0));
+        assert_eq!(calls.concat().iter().position(|s| *s == 20).unwrap() > 1, true);
+    }
+
+    #[test]
+    fn zip_runs_in_deep_or_with_flag_only() {
+        for (m, flag, want) in [
+            (Mode::Deep, false, true),
+            (Mode::Default, false, false),
+            (Mode::Default, true, true),
+            (Mode::App, false, false),
+            (Mode::App, true, true),
+            (Mode::User, false, false),
+            (Mode::Quick, true, false),
+        ] {
+            assert_eq!(zip_enabled(m, flag), want, "{m:?} {flag}");
+        }
+    }
+
+    #[test]
+    fn zip_entries_are_scanned_counted_and_reported() {
+        let base = std::env::temp_dir().join(format!("sp-zip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let zips = [("/system/big.apk".to_string(), "framework".to_string()), ("/system/none.jar".to_string(), "framework".to_string())];
+        let refs: Vec<&(String, String)> = zips.iter().collect();
+        let (mut est, mut rep, mut zs) = (Estimator::default(), Report::default(), ZipStats::default());
+        let mut inspected = Default::default();
+        let mut found = vec![];
+        let b = batch::Budget { data_cap: 100, single_max: 200, total: 400 };
+        let sc = FakeScan(RefCell::new(vec![]));
+        let cancel = AtomicBool::new(false);
+        zip_pass(&FakeDev, &FakeFetch, &sc, &refs, &mut est, &mut rep, &mut zs, &mut inspected, &|_| Some(b), &base, &cancel, &mut |e| {
+            if let Event::Found { path, signature, .. } = e {
+                found.push((path, signature));
+            }
+        })
+        .unwrap();
+        // classes.dex(10) と manifest(7)は、1 つ目のグループで調べる。my lib/x.so(20)は調べる。libok は取り出せず、libhuge は入らない
+        assert_eq!(found, vec![("/system/big.apk!classes.dex".to_string(), "Andr.Bad".to_string())]);
+        assert_eq!((zs.entries, zs.bytes), (3, 37));
+        assert_eq!((zs.failed, zs.budget, zs.nested, zs.list_failed), (1, 1, 1, 1));
+        assert_eq!(inspected.into_iter().collect::<Vec<_>>(), vec!["/system/big.apk".to_string()]);
+        assert_eq!(rep.findings[0].detail, "Andr.Bad /system/big.apk!classes.dex");
+        // 見積もりの量は、調べなかった分を引いて、調べた分と合う
+        assert_eq!(est.stream_total, est.streamed);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn eta_from_hash_and_stream_rates() {

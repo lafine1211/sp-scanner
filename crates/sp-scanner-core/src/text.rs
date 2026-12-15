@@ -58,6 +58,34 @@ pub fn finding(code: &str, lang: Lang) -> &'static str {
             "メモリや一時の置き場所に入らない大きなファイルは、ファイル全体のハッシュの定義だけで照らしました(中身の定義は使っていません)",
             "Files too large for the available memory/temp space were checked against whole-file hash signatures only",
         ),
+        "zip_inspected" => (
+            "大きな APK/jar の中のコード(classes*.dex、lib の .so、AndroidManifest.xml)を 1 つずつ取り出して調べました。数は、APK の数、調べたエントリの数 / 容量です",
+            "Code inside large APK/jar files (classes*.dex, lib .so, AndroidManifest.xml) was extracted and scanned entry by entry. Counts: APKs, entries scanned / size",
+        ),
+        "zip_not_budget" => (
+            "メモリや一時の置き場所に入らず、調べなかった ZIP の中のエントリがあります",
+            "Entries inside ZIP files that did not fit in memory/temp space were not scanned",
+        ),
+        "zip_not_failed" => (
+            "取り出せなかったか、調べられなかった ZIP の中のエントリがあります(暗号化、ZIP64、名前の問題、ClamAV の失敗など)",
+            "Entries inside ZIP files could not be extracted or scanned (encrypted, ZIP64, unusual name, ClamAV failure, etc.)",
+        ),
+        "zip_not_nested" => (
+            "ZIP の中の入れ物(assets などの .dex/.so/.jar/.apk)は取り出していません(入れ子は調べません)",
+            "Containers inside ZIP files (.dex/.so/.jar/.apk under assets etc.) were not extracted (nested files are not scanned)",
+        ),
+        "zip_dup" => (
+            "ZIP の中で、ほかの APK と同じ内容(CRC-32 と大きさが同じ)のエントリは、1 回だけ調べて、残りは省きました。数は省いたエントリ、容量です",
+            "Entries identical to ones already scanned in other ZIP files (same CRC-32 and size) were skipped. Counts: entries skipped, size",
+        ),
+        "zip_list_failed" => (
+            "中の一覧を読めなかった ZIP があります(ファイル全体のハッシュだけで照らしました)",
+            "Some ZIP files could not be listed (checked by whole-file hash only)",
+        ),
+        "zip_limit" => (
+            "ZIP の中身の検査には限りがあります。ClamAV が APK 全体を見るときだけ使う条件の定義には当たりません。当たりなしは、安全の証明ではありません",
+            "Scanning inside ZIP files is limited: signatures that depend on ClamAV seeing the whole APK container cannot match. No match is not proof of safety",
+        ),
         "hash_fallback" => (
             "メモリが足りないか ClamAV が失敗したため、ハッシュの定義だけで照らしたファイルがあります",
             "Some files were checked with hash signatures only (low memory or ClamAV failed)",
