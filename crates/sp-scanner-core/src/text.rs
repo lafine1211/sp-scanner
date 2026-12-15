@@ -307,7 +307,7 @@ mod advice_tests {
         assert!(u.contains("adb shell pm uninstall com.a\n") && u.contains("pm uninstall com.b\n"));
         assert!(!u.contains("入れた元"));
         let m = advice_body(&f("advice_user_app", "com.a,com.b", "com.a\tcom.android.vending\ncom.b\t", "medium"), Lang::Ja);
-        assert!(m.contains("似た部分があります") && m.contains("入れた元を確かめます"));
+        assert!(m.contains("似た部分があります") && m.contains("入れた元を確かめてください"));
         assert!(m.contains("com.a: com.android.vending") && m.contains("com.b: 不明"));
         assert!(m.contains("pm uninstall com.a\n"));
         let s = advice_body(&f("advice_system_app", "com.s", "com.s\t", "high"), Lang::Ja);
@@ -319,7 +319,11 @@ mod advice_tests {
         assert!(fw.contains("ファクトリーリセット") && fw.contains("買い替え") && fw.contains("2 段階認証"));
         assert!(!fw.contains("入れた元"));
         let q = advice_body(&f("advice_unknown_place", "com.q", "com.q\t", "medium"), Lang::Ja);
-        assert!(q.contains("場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールします"));
+        assert!(q.contains("場所の種類を判定できませんでした。パッケージ名を確かめて、利用者のアプリなら、アンインストールしてください"));
+        // この検査が何もしないことと、手順が利用者への指示であること(「取り除きます」のように、検査が行うと読めない)
+        for b in [&u, &m, &fw] {
+            assert!(b.contains("何も消しません") && !b.contains("取り除きます"));
+        }
         // 共通の逃げの文言は出さない
         for b in [&u, &m, &s, &fw, &q] {
             assert!(!b.contains("誤検知") && !b.contains("安全とは限りません"));
