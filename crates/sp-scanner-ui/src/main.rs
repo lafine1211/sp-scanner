@@ -954,11 +954,13 @@ impl App {
         fb.draw(cv, 100, 24, &format!("{}{w}", t("sum.warn", lang)), 14, ORANGE, 90);
         fb.draw(cv, 194, 24, &format!("{}{i}", t("sum.info", lang)), 14, GREY, 120);
         let dv = |k: &str| rep.device.get(k).map(String::as_str).unwrap_or("");
+        let patch_label = if lang == Lang::Ja { "パッチ" } else { "patch" };
         let dline = format!(
-            "{} {}  Android {}  {}",
+            "{} {}  Android {}  {} {}",
             dv("ro.product.manufacturer"),
             dv("ro.product.model"),
             dv("ro.build.version.release"),
+            patch_label,
             dv("ro.build.version.security_patch")
         );
         f.draw(cv, 6, 43, &dline, 12, GREY, W - 12);
