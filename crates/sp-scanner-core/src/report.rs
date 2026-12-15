@@ -44,10 +44,48 @@ impl Report {
         self.findings.iter().filter(|f| f.level == level).count()
     }
 
-    /// 危険、注意、確認の順に並べる(同じ段のなかは見つけた順)。
+    /// 危険、注意、確認の順に並べる。同じ段のなかは、重要なもの(/data/app/ にあるシステムのアプリ、
+    /// 署名も名前も見慣れないもの)を先に、まとめた行を後ろに。それ以外は見つけた順。
     pub fn sorted_findings(&self) -> Vec<&Finding> {
         let mut v: Vec<&Finding> = self.findings.iter().collect();
-        v.sort_by_key(|f| f.level);
+        v.sort_by_key(|f| (f.level, rank(f.code)));
         v
+    }
+}
+
+fn rank(code: &str) -> u8 {
+    match code {
+        "unusual_system_app_updated" => 0,
+        "unusual_system_app" => 1,
+        "unusual_system_app_platform_signed" | "unusual_system_app_overlay" => 3,
+        _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn important_unusual_rows_come_before_grouped_rows() {
+        let mut r = Report::default();
+        r.add(Level::Info, "unusual_system_app_overlay", "(2) a, b", "");
+        r.add(Level::Info, "sideloaded", "x", "");
+        r.add(Level::Info, "unusual_system_app", "c", "/vendor/c.apk");
+        r.add(Level::Info, "unusual_system_app_platform_signed", "(1) d", "");
+        r.add(Level::Info, "unusual_system_app_updated", "e", "/data/app/e.apk");
+        r.add(Level::Warn, "accessibility", "w", "");
+        let codes: Vec<_> = r.sorted_findings().iter().map(|f| f.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                "accessibility",
+                "unusual_system_app_updated",
+                "unusual_system_app",
+                "sideloaded",
+                "unusual_system_app_overlay",
+                "unusual_system_app_platform_signed"
+            ]
+        );
     }
 }

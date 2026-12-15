@@ -146,9 +146,117 @@ pub fn check_special_access(sh: &dyn Shell, pkgs: &[Package], rep: &mut Report) 
     }
 }
 
+/// `dumpsys package` の署名の欄(`signatures=PackageSignatures{... signatures:[abc1234], past signatures:[]}`、
+/// 古い版の `signatures=PackageSignatures{xxx [abc1234]}`)から、今の署名の値を取る。取れなければ空。
+pub fn parse_signatures(dump: &str) -> BTreeSet<String> {
+    let Some(line) = dump.lines().find(|l| l.contains("signatures=")) else { return BTreeSet::new() };
+    let rest = &line[line.find("signatures=").unwrap_or(0) + "signatures=".len()..];
+    let inner = match rest.find("signatures:[") {
+        Some(i) => &rest[i + "signatures:[".len()..],
+        None => match rest.find('[') {
+            Some(i) => &rest[i + 1..],
+            None => return BTreeSet::new(),
+        },
+    };
+    let inner = inner.split(']').next().unwrap_or("");
+    inner
+        .split(',')
+        .map(|x| x.trim().to_lowercase())
+        .filter(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// 1 回の adb で、パッケージごとの署名を取る(署名の行だけを端末で絞る)。取れなかったものは含めない。
+fn signatures_of(sh: &dyn Shell, names: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut result = BTreeMap::new();
+    for part in names.chunks(20) {
+        let cmd = part
+            .iter()
+            .map(|n| format!("echo '#{0}'; dumpsys package '{0}' | grep -m1 'signatures='", n))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let out = sh.shell(&cmd, 300);
+        let mut current: Option<&str> = None;
+        let mut block = String::new();
+        let mut flush = |cur: Option<&str>, block: &mut String| {
+            if let Some(c) = cur {
+                let sigs = parse_signatures(block);
+                if !sigs.is_empty() {
+                    result.insert(c.to_string(), sigs);
+                }
+            }
+            block.clear();
+        };
+        for line in out.lines() {
+            if let Some(n) = line.trim().strip_prefix('#') {
+                flush(current, &mut block);
+                current = Some(n);
+            } else {
+                block.push_str(line);
+                block.push('\n');
+            }
+        }
+        flush(current, &mut block);
+    }
+    result
+}
+
+/// オーバーレイの APK に、コード(dex)が入っているか。端末に unzip が無いなどで分からなければ None。
+fn overlay_has_dex(sh: &dyn Shell, paths: &[&str]) -> BTreeMap<String, bool> {
+    let mut result = BTreeMap::new();
+    if paths.is_empty() || sh.shell("command -v unzip", 20).trim().is_empty() {
+        return result;
+    }
+    for part in paths.chunks(20) {
+        let cmd = part
+            .iter()
+            .map(|p| format!("echo '#{0}'; unzip -l '{0}' 2>&1 | grep -E 'Archive:|\\.dex$'", p))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let out = sh.shell(&cmd, 120);
+        let mut current: Option<&str> = None;
+        let (mut readable, mut dex) = (false, false);
+        let mut done: Vec<(String, bool, bool)> = vec![];
+        for line in out.lines() {
+            let t = line.trim();
+            if let Some(n) = t.strip_prefix('#') {
+                if let Some(c) = current {
+                    done.push((c.to_string(), readable, dex));
+                }
+                current = Some(n);
+                (readable, dex) = (false, false);
+            } else if t.contains("Archive:") {
+                readable = true;
+            } else if t.ends_with(".dex") {
+                dex = true;
+            }
+        }
+        if let Some(c) = current {
+            done.push((c.to_string(), readable, dex));
+        }
+        for (p, readable, dex) in done {
+            if readable {
+                result.insert(p, dex);
+            }
+        }
+    }
+    result
+}
+
+/// 「(件数) 名前, 名前」の形に。何が除かれたか分かるように、名前を残す。
+fn grouped_subject(names: &[String]) -> String {
+    format!("({}) {}", names.len(), names.join(", "))
+}
+
 /// メーカー名とも Google とも、よくあるチップの会社とも関係のない名前のシステムのアプリ。
 /// これだけでマルウェアとは言えないので、見直す候補として出す。デフォルトの調査では、これを抜き出す。
-pub fn check_unusual_system_apps(info: &BTreeMap<String, String>, pkgs: &[Package], rep: &mut Report) -> Vec<Package> {
+/// 返すのは、名前が当たらなかったすべてのアプリ(出し方をまとめても、APK の検査の対象は変わらない)。
+/// 出し方は、重要な順に:
+/// 1. `unusual_system_app_updated`:システムのアプリなのに、実体が /data/app/ にある(更新された、または差し替えられた)
+/// 2. `unusual_system_app`:署名がプラットフォームと同じと確かめられず、名前も見慣れない(署名が取れない場合も)
+/// 3. `unusual_system_app_platform_signed`:プラットフォームと同じ署名(メーカーの本体のアプリ)を 1 行に
+/// 4. `unusual_system_app_overlay`:コードを持たないオーバーレイを 1 行に
+pub fn check_unusual_system_apps(sh: &dyn Shell, info: &BTreeMap<String, String>, pkgs: &[Package], rep: &mut Report) -> Vec<Package> {
     let brands: BTreeSet<String> = ["ro.product.manufacturer", "ro.product.brand"]
         .iter()
         .filter_map(|k| info.get(*k))
@@ -161,8 +269,51 @@ pub fn check_unusual_system_apps(info: &BTreeMap<String, String>, pkgs: &[Packag
         if COMMON_PREFIXES.iter().any(|pre| n.starts_with(pre)) || brands.iter().any(|b| n.contains(b.as_str())) {
             continue;
         }
-        rep.add(Level::Info, "unusual_system_app", &p.name, &p.path);
         found.push(p.clone());
+    }
+    if found.is_empty() {
+        return found;
+    }
+
+    // 読み取り専用の領域(/system、/system_ext、/product、/vendor、/odm)ではなく /data/ に実体があれば、更新または差し替え
+    let is_updated = |p: &Package| p.path.starts_with("/data/");
+    let overlay_paths: Vec<&str> =
+        found.iter().filter(|p| !is_updated(p) && p.path.contains("/overlay/")).map(|p| p.path.as_str()).collect();
+    let dex = overlay_has_dex(sh, &overlay_paths);
+    let is_overlay = |p: &Package| !is_updated(p) && p.path.contains("/overlay/") && dex.get(&p.path) != Some(&true);
+
+    // 署名は、/data/app/ のもの(個別に出す)とオーバーレイ(コードが無い)以外で比べる
+    let to_sign: Vec<&str> =
+        found.iter().filter(|p| !is_updated(p) && !is_overlay(p)).map(|p| p.name.as_str()).collect();
+    let platform = if to_sign.is_empty() { None } else { signatures_of(sh, &["android"]).remove("android") };
+    let sigs = match &platform {
+        Some(_) => signatures_of(sh, &to_sign),
+        None => BTreeMap::new(),
+    };
+
+    let (mut updated, mut plain, mut signed, mut overlays) = (vec![], vec![], vec![], vec![]);
+    for p in &found {
+        if is_updated(p) {
+            updated.push(p);
+        } else if is_overlay(p) {
+            overlays.push(p.name.clone());
+        } else if platform.is_some() && sigs.get(&p.name).is_some_and(|s| Some(s) == platform.as_ref()) {
+            signed.push(p.name.clone());
+        } else {
+            plain.push(p);
+        }
+    }
+    for p in updated {
+        rep.add(Level::Info, "unusual_system_app_updated", &p.name, &p.path);
+    }
+    for p in plain {
+        rep.add(Level::Info, "unusual_system_app", &p.name, &p.path);
+    }
+    if !signed.is_empty() {
+        rep.add(Level::Info, "unusual_system_app_platform_signed", grouped_subject(&signed), "");
+    }
+    if !overlays.is_empty() {
+        rep.add(Level::Info, "unusual_system_app_overlay", grouped_subject(&overlays), "");
     }
     found
 }
@@ -272,8 +423,105 @@ mod tests {
             pkg("com.xyz.update", true),
             pkg("com.other", false),
         ];
-        let found = check_unusual_system_apps(&info(&[("ro.product.manufacturer", "ACME")]), &pkgs, &mut rep);
+        let found = check_unusual_system_apps(&FakeShell::new(&[]), &info(&[("ro.product.manufacturer", "ACME")]), &pkgs, &mut rep);
         assert_eq!(found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["com.xyz.update"]);
+    }
+
+    fn pkg_at(name: &str, path: &str) -> Package {
+        Package { name: name.into(), path: path.into(), system: true, installer: String::new() }
+    }
+
+    const SIG_LINE: &str = "    signatures=PackageSignatures{4a1b2c3 version:3, signatures:[5d3f1a2b], past signatures:[]}\n";
+
+    #[test]
+    fn signatures_parse_new_and_old_forms() {
+        assert_eq!(parse_signatures(SIG_LINE), ["5d3f1a2b".to_string()].into());
+        let two = "signatures=PackageSignatures{1 version:3, signatures:[aa11, BB22], past signatures:[cc33]}";
+        assert_eq!(parse_signatures(two), ["aa11".to_string(), "bb22".to_string()].into());
+        assert_eq!(parse_signatures("signatures=PackageSignatures{7f [9e8d7c]}"), ["9e8d7c".to_string()].into());
+        assert!(parse_signatures("versionName=1.0\n").is_empty());
+        assert!(parse_signatures("signatures=PackageSignatures{1 version:3, signatures:[], past signatures:[]}").is_empty());
+    }
+
+    fn unusual_fixture(with_unzip: bool) -> (FakeShell, Vec<Package>) {
+        let mut replies: Vec<(&'static str, &str)> = vec![
+            ("echo '#android'", "#android\n    signatures=PackageSignatures{4a1b2c3 version:3, signatures:[5d3f1a2b], past signatures:[]}\n"),
+            (
+                "echo '#com.over.b'",
+                "#com.over.b\n#com.mfg.core\n    signatures=PackageSignatures{9 version:3, signatures:[5d3f1a2b], past signatures:[]}\n#com.vendor.odd\n    signatures=PackageSignatures{8 version:3, signatures:[0badf00d], past signatures:[]}\n#com.nosig.app\n",
+            ),
+        ];
+        if with_unzip {
+            replies.push(("command -v unzip", "/system/bin/unzip\n"));
+            replies.push((
+                "echo '#/product/overlay/A.apk'",
+                "#/product/overlay/A.apk\nArchive:  /product/overlay/A.apk\n#/product/overlay/B.apk\nArchive:  /product/overlay/B.apk\n      9000  01-01-2009 00:00   classes.dex\n",
+            ));
+        }
+        let sh = FakeShell::new(&replies);
+        let pkgs = vec![
+            pkg_at("com.over.a", "/product/overlay/A.apk"),
+            pkg_at("com.over.b", "/product/overlay/B.apk"),
+            pkg_at("com.mfg.core", "/system/priv-app/Core/Core.apk"),
+            pkg_at("com.vendor.odd", "/vendor/app/Odd/Odd.apk"),
+            pkg_at("com.nosig.app", "/system_ext/app/N/N.apk"),
+            pkg_at("com.upd.app", "/data/app/~~x==/com.upd.app-1/base.apk"),
+            pkg_at("com.google.x", "/system/app/G/G.apk"),
+        ];
+        (sh, pkgs)
+    }
+
+    #[test]
+    fn unusual_split_by_overlay_signature_and_area() {
+        let (sh, pkgs) = unusual_fixture(true);
+        let mut rep = Report::default();
+        let found = check_unusual_system_apps(&sh, &info(&[]), &pkgs, &mut rep);
+        let got: Vec<_> = rep.findings.iter().map(|f| (f.code, f.subject.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("unusual_system_app_updated", "com.upd.app"),
+                ("unusual_system_app", "com.over.b"),
+                ("unusual_system_app", "com.vendor.odd"),
+                ("unusual_system_app", "com.nosig.app"),
+                ("unusual_system_app_platform_signed", "(1) com.mfg.core"),
+                ("unusual_system_app_overlay", "(1) com.over.a"),
+            ]
+        );
+        // com.over.b は dex を持つので、オーバーレイとは扱わず、署名を調べる(取れないので個別)
+        // 検査の対象は、まとめ方によらず、名前が当たらなかったすべて(com.google.x だけが外れる)
+        assert_eq!(found.len(), 6);
+        assert!(found.iter().all(|p| p.name != "com.google.x"));
+    }
+
+    #[test]
+    fn overlay_with_dex_is_not_grouped() {
+        let (sh, pkgs) = unusual_fixture(true);
+        let mut rep = Report::default();
+        check_unusual_system_apps(&sh, &info(&[]), &pkgs, &mut rep);
+        let over = rep.findings.iter().find(|f| f.code == "unusual_system_app_overlay").unwrap();
+        assert!(!over.subject.contains("com.over.b"));
+        assert!(rep.findings.iter().any(|f| f.code == "unusual_system_app" && f.subject == "com.over.b"));
+    }
+
+    #[test]
+    fn overlay_falls_back_to_path_without_unzip() {
+        let (sh, pkgs) = unusual_fixture(false);
+        let mut rep = Report::default();
+        check_unusual_system_apps(&sh, &info(&[]), &pkgs, &mut rep);
+        let over = rep.findings.iter().find(|f| f.code == "unusual_system_app_overlay").unwrap();
+        assert_eq!(over.subject, "(2) com.over.a, com.over.b");
+    }
+
+    #[test]
+    fn unusual_without_platform_signature_stays_listed() {
+        // dumpsys から署名が取れないときは、まとめず、従来どおり個別に出す(黙って捨てない)
+        let sh = FakeShell::new(&[]);
+        let pkgs = vec![pkg_at("com.mfg.core", "/system/priv-app/Core/Core.apk")];
+        let mut rep = Report::default();
+        let found = check_unusual_system_apps(&sh, &info(&[]), &pkgs, &mut rep);
+        assert_eq!(found.len(), 1);
+        assert_eq!(rep.findings[0].code, "unusual_system_app");
     }
 
     #[test]

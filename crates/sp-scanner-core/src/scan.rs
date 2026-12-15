@@ -182,7 +182,7 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
             }
         }
         checks::check_special_access(&adb, &pkgs, &mut rep);
-        let unusual = checks::check_unusual_system_apps(&info, &pkgs, &mut rep);
+        let unusual = checks::check_unusual_system_apps(&adb, &info, &pkgs, &mut rep);
         let user: Vec<Package> = pkgs.iter().filter(|p| !p.system).cloned().collect();
         match mode {
             Mode::Quick => (vec![], vec![]),
