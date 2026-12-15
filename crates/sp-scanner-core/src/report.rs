@@ -41,13 +41,13 @@ impl Report {
     }
 
     pub fn count(&self, level: Level) -> usize {
-        self.findings.iter().filter(|f| f.level == level).count()
+        self.findings.iter().filter(|f| f.level == level && !crate::advice::is_advice(f.code)).count()
     }
 
-    /// 危険、注意、確認の順に並べる(同じ段のなかは見つけた順)。
+    /// 危険、注意、確認の順に並べる(同じ段のなかは見つけた順)。対処の案内は、危険の段の最後に置く。
     pub fn sorted_findings(&self) -> Vec<&Finding> {
         let mut v: Vec<&Finding> = self.findings.iter().collect();
-        v.sort_by_key(|f| f.level);
+        v.sort_by_key(|f| if crate::advice::is_advice(f.code) { (Level::Danger, 1) } else { (f.level, 0) });
         v
     }
 }

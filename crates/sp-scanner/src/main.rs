@@ -103,6 +103,11 @@ fn print_report(rep: &Report, lang: Lang) {
         );
     }
     for f in rep.sorted_findings() {
+        if sp_scanner_core::advice::is_advice(f.code) {
+            println!("[{}] {}", text::level(f.level, lang), text::finding(f.code, lang));
+            print!("{}", text::advice_body(f, lang));
+            continue;
+        }
         println!("[{}] {}: {} {}", text::level(f.level, lang), text::finding(f.code, lang), f.subject, f.detail);
     }
     if rep.scanned_files == 0 {

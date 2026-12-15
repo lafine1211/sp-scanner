@@ -1008,7 +1008,11 @@ impl App {
             }
         } else {
             let fd = sorted[self.result_sel - 1];
-            format!("{} {}", fd.subject, fd.detail)
+            if sp_scanner_core::advice::is_advice(fd.code) {
+                text::advice_short(fd.code, lang).to_string()
+            } else {
+                format!("{} {}", fd.subject, fd.detail)
+            }
         };
         for (k, l) in wrap(f, &detail, 12, W - 12, 2).iter().enumerate() {
             f.draw(cv, 6, 121 + k as i32 * 15, l, 12, TEXT, W - 12);

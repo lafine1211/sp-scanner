@@ -360,6 +360,8 @@ pub fn scan(mode: Mode, packages: &[String], cancel: &AtomicBool, emit: &mut dyn
         done_bytes: total,
         total_bytes: total,
     }));
+    let system_pkgs: std::collections::BTreeSet<String> = pkgs.iter().filter(|p| p.system).map(|p| p.name.clone()).collect();
+    crate::advice::add_advice(&mut rep, &system_pkgs);
     rep.seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
 }
