@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const MB: u64 = 1024 * 1024;
+pub const MB: u64 = 1024 * 1024;
 /// 置き場所の全体の上限(これ以上は使わない)。
 const TOTAL_CAP: u64 = 256 * MB;
 /// 1 回のバッチに集めるファイルの量の上限。

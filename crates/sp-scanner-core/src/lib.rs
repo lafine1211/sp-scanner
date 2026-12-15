@@ -19,6 +19,7 @@ pub mod run;
 pub mod scan;
 pub mod sha256;
 pub mod text;
+pub mod zipscan;
 
 pub use report::{Finding, Level, Report};
 pub use scan::{scan, Event, Mode, Progress};
